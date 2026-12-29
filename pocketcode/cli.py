@@ -123,6 +123,7 @@ def _help_text(ui: UI) -> str:
         ("/copy", "Copy last reply to clipboard"),
         ("/paste", "Use clipboard text as prompt"),
         ("/notify", "Toggle termux-notification"),
+        ("/banner", "Show ASCII art banner"),
         ("/clear", "Clear conversation history"),
         ("/exit", "Quit PocketCode"),
     ]
@@ -384,6 +385,9 @@ def _handle_slash(
         agent.config.notify_on_done = not agent.config.notify_on_done
         agent.config.save()
         ui.success(f"Notifications {'ON' if agent.config.notify_on_done else 'OFF'}")
+        return True, None
+    if cmd == "/banner":
+        ui.banner(version=__version__, termux=is_termux())
         return True, None
     if cmd == "/setup":
         run_setup_wizard(agent.config, ui)

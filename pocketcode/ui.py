@@ -80,6 +80,73 @@ class UI:
     def warn(self, text: str) -> None:
         self.write_line(self.yellow("! ") + text)
 
+    def _gradient_line(self, text: str, palette: Tuple[int, ...]) -> str:
+        if not self.color or not text:
+            return text
+        n = len(text)
+        p = len(palette)
+        out = []
+        for i, ch in enumerate(text):
+            if ch == " ":
+                out.append(ch)
+            else:
+                color_idx = palette[int(i * p / max(n, 1)) % p]
+                out.append(f"\033[38;5;{color_idx}m{ch}")
+        out.append("\033[0m")
+        return "".join(out)
+
+    def banner(self, version: str, termux: bool = False) -> None:
+        w = self.width()
+        tag = " [termux]" if termux else ""
+        # Cyan -> sky blue -> indigo -> purple -> magenta
+        palette_top = (51, 45, 39, 75, 99, 135)
+        palette_bot = (45, 39, 75, 99, 141, 177)
+        phone_color = "38;5;51"
+
+        if w >= 38:
+            phone = [
+                "  ┌─────┐  ",
+                "  │ ❯_  │  ",
+                "  │ ··· │  ",
+                "  └─[○]─┘  ",
+            ]
+            word = [
+                "█▀█ █▀█ █▀▀ █▄▀ █▀▀ ▀█▀",
+                "█▀▀ █▄█ █▄▄ █░█ ██▄ ░█░",
+                f"█▀▀ █▀█ █▀▄ █▀▀  v{version}",
+                f"█▄▄ █▄█ █▄▀ ██▄  {'termux' if termux else 'mobile cli'}",
+            ]
+            self.write_line()
+            for idx, (ph, wd) in enumerate(zip(phone, word)):
+                pal = palette_top if idx < 2 else palette_bot
+                if idx == 1 and self.color:
+                    ph_styled = (
+                        self.c("  │ ", phone_color)
+                        + self.bold(self.green("❯_"))
+                        + self.c("  │  ", phone_color)
+                    )
+                else:
+                    ph_styled = self.c(ph, phone_color)
+                if idx >= 2:
+                    # Keep version/tag subtle next to the block letters
+                    art_part, meta_part = wd[:16], wd[16:]
+                    wd_styled = self._gradient_line(art_part, pal) + self.dim(meta_part)
+                else:
+                    wd_styled = self._gradient_line(wd, pal)
+                self.write_line(ph_styled + wd_styled)
+            self.write_line()
+        else:
+            self.write_line()
+            self.write_line(self.c("  ┌───┐  ", phone_color) + self._gradient_line("POCKET", palette_top))
+            self.write_line(
+                self.c("  │", phone_color)
+                + self.bold(self.green("❯_"))
+                + self.c(" │  ", phone_color)
+                + self._gradient_line("CODE", palette_bot)
+            )
+            self.write_line(self.c("  └[○]┘  ", phone_color) + self.dim(f"v{version}{tag}"))
+            self.write_line()
+
     def header(
         self,
         version: str,
@@ -91,9 +158,7 @@ class UI:
         has_key: bool = True,
     ) -> None:
         w = self.width()
-        tag = " [termux]" if termux else ""
-        title = self.bold(self.cyan("PocketCode")) + self.dim(f" v{version}{tag}")
-        self.write_line(title)
+        self.banner(version=version, termux=termux)
         meta = f"{provider}/{model} · mode:{mode}"
         if not has_key:
             meta += " · no key"
