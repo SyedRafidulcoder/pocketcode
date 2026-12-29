@@ -1,0 +1,271 @@
+"""Agentic loop with tool execution, permission modes, streaming, and compaction."""
+
+from __future__ import annotations
+
+import platform
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Set
+
+from .config import Config, is_termux
+from .providers import ModelResponse, ProviderError, complete
+from .session import Session, find_project_instructions
+from .tools import (
+    EXEC_TOOLS,
+    READ_ONLY_TOOLS,
+    TOOL_SCHEMAS,
+    WRITE_TOOLS,
+    execute_tool,
+    preview_tool_call,
+    summarize_tool_call,
+)
+from .ui import UI
+
+
+def build_system_prompt(workspace: Path, mode: str) -> str:
+    env_label = "Termux (Android)" if is_termux() else f"{platform.system()} {platform.machine()}"
+    mode_note = {
+        "ask": "You can inspect files freely and request edits/commands (user confirms writes and shell commands).",
+        "auto": "File edits are auto-approved; shell commands require user confirmation.",
+        "yolo": "All tools run without confirmation. Be extra careful with destructive commands.",
+        "plan": "PLAN MODE (read-only): write_file, edit_file, and run_command are blocked. Inspect and propose a clear plan.",
+    }.get(mode, "")
+    lines = [
+        "You are PocketCode, a concise, expert coding agent running in a mobile terminal.",
+        f"Environment: {env_label}",
+        f"Workspace: {workspace.resolve()}",
+        f"Permission mode: {mode}. {mode_note}",
+        "",
+        "Guidelines:",
+        "- Keep responses concise and well-structured for a narrow phone screen.",
+        "- Read files before editing them. Prefer edit_file for targeted changes.",
+        "- Never invent file contents or command results; use tools to verify.",
+        "- After making edits, run relevant tests or checks if helpful.",
+        "- Avoid overly wide tables or verbose boilerplate.",
+    ]
+    extra = find_project_instructions(workspace)
+    if extra:
+        lines.append("")
+        lines.append(extra)
+    return "\n".join(lines)
+
+
+@dataclass
+class RunResult:
+    text: str = ""
+    steps: int = 0
+    interrupted: bool = False
+    error: Optional[str] = None
+    turn_input_tokens: int = 0
+    turn_output_tokens: int = 0
+
+
+class Agent:
+    def __init__(
+        self,
+        config: Config,
+        ui: UI,
+        workspace: Path,
+        session: Optional[Session] = None,
+        non_interactive: bool = False,
+        completion_fn: Optional[Callable[..., ModelResponse]] = None,
+    ):
+        self.config = config
+        self.ui = ui
+        self.workspace = workspace.resolve()
+        self.session = session or Session(workspace=str(self.workspace))
+        if not self.session.workspace:
+            self.session.workspace = str(self.workspace)
+        self.non_interactive = non_interactive
+        self.always_allowed: Set[str] = set()
+        self._complete = completion_fn or complete
+
+    def _active_tools(self) -> List[Dict]:
+        if self.config.mode == "plan":
+            return [t for t in TOOL_SCHEMAS if t["name"] in READ_ONLY_TOOLS]
+        return TOOL_SCHEMAS
+
+    def _needs_confirmation(self, tool_name: str) -> bool:
+        if tool_name in READ_ONLY_TOOLS:
+            return False
+        if tool_name in self.always_allowed:
+            return False
+        mode = self.config.mode
+        if mode == "yolo":
+            return False
+        if mode == "auto" and tool_name in WRITE_TOOLS:
+            return False
+        return True
+
+    def run_turn(self, user_text: str) -> RunResult:
+        self.session.messages.append({"role": "user", "content": user_text})
+        self.session.turns += 1
+        result = RunResult()
+        system_prompt = build_system_prompt(self.workspace, self.config.mode)
+        tools = self._active_tools()
+
+        for step in range(1, self.config.max_steps + 1):
+            result.steps = step
+            streamed_any = False
+
+            def on_delta(chunk: str) -> None:
+                nonlocal streamed_any
+                if not streamed_any:
+                    streamed_any = True
+                self.ui.write(chunk)
+
+            try:
+                response = self._complete(
+                    self.config,
+                    system_prompt,
+                    self.session.messages,
+                    tools,
+                    on_text_delta=on_delta,
+                    stream=self.config.stream,
+                )
+            except KeyboardInterrupt:
+                if streamed_any:
+                    self.ui.write_line()
+                self.ui.warn("Interrupted.")
+                result.interrupted = True
+                return result
+            except ProviderError as e:
+                if streamed_any:
+                    self.ui.write_line()
+                result.error = str(e)
+                return result
+
+            if streamed_any and not response.text.endswith("\n"):
+                self.ui.write_line()
+
+            result.turn_input_tokens += response.usage.input_tokens
+            result.turn_output_tokens += response.usage.output_tokens
+            self.session.record_usage(
+                self.config,
+                response.usage.input_tokens,
+                response.usage.output_tokens,
+            )
+
+            assistant_msg: Dict = {"role": "assistant", "content": response.text}
+            if response.tool_calls:
+                assistant_msg["tool_calls"] = [
+                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                    for tc in response.tool_calls
+                ]
+            self.session.messages.append(assistant_msg)
+            result.text = response.text
+
+            if not response.tool_calls:
+                if self.config.notify_on_done and step >= 2:
+                    self.ui.notify("PocketCode done", response.text.strip()[:120] or "Task complete.")
+                return result
+
+            # Execute requested tools in order.
+            for tc in response.tool_calls:
+                summary = summarize_tool_call(tc.name, tc.arguments)
+                is_write = tc.name in WRITE_TOOLS
+                is_exec = tc.name in EXEC_TOOLS
+                self.ui.tool_start(summary, is_write=is_write, is_exec=is_exec)
+
+                # Block mutating tools in plan mode even if model hallucinates one.
+                if self.config.mode == "plan" and tc.name not in READ_ONLY_TOOLS:
+                    self.ui.tool_done("blocked (plan mode)", is_error=True)
+                    self.session.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": "Blocked: currently in read-only plan mode.",
+                            "is_error": True,
+                        }
+                    )
+                    continue
+
+                if self._needs_confirmation(tc.name):
+                    if self.non_interactive:
+                        self.ui.tool_done("denied (non-interactive; pass --yes)", is_error=True)
+                        self.session.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": tc.name,
+                                "content": "Permission denied in non-interactive mode. User did not pass --yes.",
+                                "is_error": True,
+                            }
+                        )
+                        continue
+
+                    preview = preview_tool_call(tc.name, tc.arguments, self.workspace)
+                    decision, note = self.ui.confirm_tool(tc.name, summary, preview)
+                    if decision == "always":
+                        self.always_allowed.add(tc.name)
+                    elif decision in ("no", "note"):
+                        msg = (
+                            f"User skipped this action with note: {note}"
+                            if note
+                            else "User declined this action."
+                        )
+                        self.ui.tool_done("skipped", is_error=True)
+                        self.session.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": tc.name,
+                                "content": msg,
+                                "is_error": True,
+                            }
+                        )
+                        continue
+
+                tool_res = execute_tool(tc.name, tc.arguments, self.workspace)
+                self.ui.tool_done(tool_res.summary, is_error=tool_res.is_error)
+                self.session.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": tool_res.content,
+                        "is_error": tool_res.is_error,
+                    }
+                )
+
+        self.ui.warn(f"Reached max steps ({self.config.max_steps}). Reply to continue.")
+        if self.config.notify_on_done:
+            self.ui.notify("PocketCode paused", f"Reached max steps ({self.config.max_steps}).")
+        return result
+
+    def compact(self) -> str:
+        """Summarize conversation history to save context and API cost."""
+        if len(self.session.messages) < 4:
+            return "Nothing to compact yet."
+
+        prompt = (
+            "Summarize this coding session so we can continue seamlessly. "
+            "Include: goal, files read/modified, key decisions, commands/tests run, and open next steps. "
+            "Be concise (under 250 words)."
+        )
+        compact_messages = list(self.session.messages) + [{"role": "user", "content": prompt}]
+        resp = self._complete(
+            self.config,
+            "You summarize coding conversations accurately and concisely.",
+            compact_messages,
+            [],
+            on_text_delta=None,
+            stream=False,
+        )
+        self.session.record_usage(self.config, resp.usage.input_tokens, resp.usage.output_tokens)
+        summary = resp.text.strip()
+        if not summary:
+            return "Compaction returned empty summary; history unchanged."
+        old_count = len(self.session.messages)
+        self.session.messages = [
+            {
+                "role": "user",
+                "content": f"[Previous conversation summary]\n{summary}",
+            },
+            {
+                "role": "assistant",
+                "content": "Understood. I have the session context ready—what's next?",
+            },
+        ]
+        return f"Compacted {old_count} messages → 2 summary messages."

@@ -1,0 +1,673 @@
+"""CLI entrypoint, interactive REPL, setup wizard, and slash commands."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+from . import __version__
+from .agent import Agent
+from .config import (
+    PROVIDERS,
+    Config,
+    config_path,
+    history_path,
+    is_termux,
+    load_config,
+)
+from .providers import ProviderError
+from .session import Session, list_sessions
+from .ui import UI
+
+try:
+    import readline
+except ImportError:  # pragma: no cover
+    readline = None  # type: ignore
+
+
+def _mask_key(key: Optional[str]) -> str:
+    if not key:
+        return "(not set)"
+    if len(key) <= 10:
+        return "*" * len(key)
+    return f"{key[:4]}…{key[-4:]}"
+
+
+def _setup_readline() -> None:
+    if readline is None:
+        return
+    hpath = history_path()
+    try:
+        hpath.parent.mkdir(parents=True, exist_ok=True)
+        if hpath.exists():
+            readline.read_history_file(str(hpath))
+        readline.set_history_length(300)
+    except OSError:
+        pass
+
+
+def _save_readline() -> None:
+    if readline is None:
+        return
+    try:
+        hpath = history_path()
+        hpath.parent.mkdir(parents=True, exist_ok=True)
+        readline.write_history_file(str(hpath))
+    except OSError:
+        pass
+
+
+def _prompt_str(ui: UI) -> str:
+    if ui.color:
+        # Wrap ANSI sequences with \001/\002 so readline calculates cursor width accurately on mobile.
+        return "\001\033[1;36m\002❯\001\033[0m\002 "
+    return "> "
+
+
+def _short_cwd(workspace: Path) -> str:
+    home = str(Path.home())
+    full = str(workspace.resolve())
+    if full.startswith(home):
+        return "~" + full[len(home):]
+    return full
+
+
+def _format_cost(session: Session) -> str:
+    if session.input_tokens == 0 and session.output_tokens == 0:
+        return "$0.00"
+    approx = "" if session.cost_complete else "+"
+    return f"${session.estimated_cost:.4f}{approx}"
+
+
+def _help_text(ui: UI) -> str:
+    cmds = [
+        ("/help", "Show this help"),
+        ("/model [name]", "Show or switch model"),
+        ("/provider [id]", "Switch provider (saves? optional)"),
+        ("/key [id]", "Update API key for provider"),
+        ("/mode [m]", "ask | auto | yolo | plan"),
+        ("/add <file>", "Attach file content to next prompt"),
+        ("/diff", "Show git status & short diff"),
+        ("/status", "Provider, model, mode, tokens"),
+        ("/cost", "Token & estimated cost details"),
+        ("/compact", "Summarize history to save tokens"),
+        ("/save [name]", "Save conversation session"),
+        ("/load <name>", "Resume a saved session"),
+        ("/sessions", "List saved sessions"),
+        ("/copy", "Copy last reply to clipboard"),
+        ("/paste", "Use clipboard text as prompt"),
+        ("/notify", "Toggle termux-notification"),
+        ("/clear", "Clear conversation history"),
+        ("/exit", "Quit PocketCode"),
+    ]
+    lines = [ui.bold("Commands")]
+    for cmd, desc in cmds:
+        lines.append(f"  {ui.cyan(cmd.ljust(16))} {ui.dim(desc)}")
+    return "\n".join(lines)
+
+
+def run_setup_wizard(config: Config, ui: UI) -> bool:
+    """Interactive mobile-friendly API key & provider setup."""
+    ui.rule()
+    ui.write_line(ui.bold("PocketCode Setup"))
+    ui.write_line(ui.dim(f"Config will be saved to {config_path()} (chmod 600)"))
+    ui.write_line()
+
+    names = list(PROVIDERS.keys())
+    for idx, name in enumerate(names, 1):
+        preset = PROVIDERS[name]
+        marker = " *" if name == config.provider else ""
+        key_state = " [key set]" if config.resolve_api_key(name) else ""
+        ui.write_line(f"  {ui.cyan(str(idx))}. {preset.label}{ui.green(marker)}{ui.dim(key_state)}")
+
+    ui.write_line()
+    try:
+        choice = input(f"Pick provider [1-{len(names)}] (default {config.provider}): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        ui.write_line()
+        return False
+
+    if not choice:
+        selected = config.provider if config.provider in PROVIDERS else "anthropic"
+    elif choice.isdigit() and 1 <= int(choice) <= len(names):
+        selected = names[int(choice) - 1]
+    elif choice.lower() in PROVIDERS:
+        selected = choice.lower()
+    else:
+        ui.error(f"Unknown provider choice: {choice}")
+        return False
+
+    preset = PROVIDERS[selected]
+    config.provider = selected
+
+    # Base URL prompt for custom / ollama or optional override
+    if selected in ("custom", "ollama"):
+        cur_url = config.resolve_base_url(selected)
+        try:
+            url_in = input(f"Base URL [{cur_url}]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            ui.write_line()
+            return False
+        if url_in:
+            config.base_urls[selected] = url_in.rstrip("/")
+
+    # API key prompt (hidden input)
+    existing_key = config.resolve_api_key(selected)
+    if preset.requires_key or selected in ("custom",):
+        hint = f" (Enter keeps {_mask_key(existing_key)})" if existing_key else f" ({preset.env_var})"
+        if not preset.requires_key:
+            hint = " (optional, Enter to skip)"
+        try:
+            new_key = getpass.getpass(f"API key{hint}: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            ui.write_line()
+            return False
+        if new_key:
+            config.api_keys[selected] = new_key
+        elif not existing_key and preset.requires_key:
+            ui.warn("No API key saved. You can run `pc setup` again or export the env var.")
+
+    # Model selection
+    ui.write_line()
+    if preset.suggested_models:
+        ui.write_line(ui.dim("Suggested models:"))
+        for i, m in enumerate(preset.suggested_models, 1):
+            ui.write_line(f"  {ui.cyan(str(i))}. {m}")
+    default_model = preset.default_model
+    try:
+        m_in = input(f"Model name or # [{default_model}]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        ui.write_line()
+        return False
+    if not m_in:
+        config.model = default_model
+    elif m_in.isdigit() and preset.suggested_models and 1 <= int(m_in) <= len(preset.suggested_models):
+        config.model = preset.suggested_models[int(m_in) - 1]
+    else:
+        config.model = m_in
+
+    # Notify preference on Termux
+    if is_termux():
+        try:
+            n_in = input("Enable Termux notifications when long tasks finish? [y/N]: ").strip().lower()
+            config.notify_on_done = n_in in ("y", "yes")
+        except (EOFError, KeyboardInterrupt):
+            pass
+
+    saved_to = config.save()
+    ui.write_line()
+    ui.success(f"Saved config to {saved_to}")
+    ui.info(f"Active: {config.provider} / {config.model}")
+    ui.rule()
+    return True
+
+
+def _show_git_diff(workspace: Path, ui: UI) -> None:
+    try:
+        status = subprocess.run(
+            ["git", "status", "-s"],
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if status.returncode != 0:
+            ui.warn("Not a git repository.")
+            return
+        diff = subprocess.run(
+            ["git", "diff", "--stat"],
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if not status.stdout.strip() and not diff.stdout.strip():
+            ui.info("Working tree clean.")
+            return
+        if status.stdout.strip():
+            ui.write_line(ui.bold("Status:"))
+            ui.write_line(status.stdout.rstrip())
+        if diff.stdout.strip():
+            ui.write_line(ui.bold("Diff stat:"))
+            ui.write_line(diff.stdout.rstrip())
+    except (OSError, subprocess.SubprocessError) as e:
+        ui.error(f"git error: {e}")
+
+
+def _show_status(agent: Agent, ui: UI) -> None:
+    cfg = agent.config
+    s = agent.session
+    src = cfg.key_source()
+    ui.write_line(f"provider : {cfg.provider} ({cfg.preset().protocol})")
+    ui.write_line(f"model    : {cfg.model}")
+    ui.write_line(f"base_url : {cfg.resolve_base_url()}")
+    ui.write_line(f"api_key  : {_mask_key(cfg.resolve_api_key())} [{src}]")
+    ui.write_line(f"mode     : {cfg.mode}")
+    ui.write_line(f"stream   : {cfg.stream}")
+    ui.write_line(f"notify   : {cfg.notify_on_done}")
+    ui.write_line(f"dir      : {_short_cwd(agent.workspace)}")
+    ui.write_line(f"turns    : {s.turns} ({len(s.messages)} msgs)")
+    ui.write_line(f"tokens   : in={s.input_tokens:,} out={s.output_tokens:,}")
+    ui.write_line(f"est cost : {_format_cost(s)}")
+
+
+def _show_cost(agent: Agent, ui: UI) -> None:
+    s = agent.session
+    cfg = agent.config
+    rates = cfg.estimate_cost(cfg.model, 1_000_000, 0)
+    rates_out = cfg.estimate_cost(cfg.model, 0, 1_000_000)
+    ui.write_line(f"model    : {cfg.model}")
+    ui.write_line(f"input    : {s.input_tokens:,} tokens")
+    ui.write_line(f"output   : {s.output_tokens:,} tokens")
+    ui.write_line(f"total    : {s.input_tokens + s.output_tokens:,} tokens")
+    if rates is not None and rates_out is not None:
+        ui.write_line(f"rate/1M  : ${rates:.2f} in / ${rates_out:.2f} out")
+    else:
+        ui.write_line("rate/1M  : unknown (add pricing override in config.json)")
+    ui.write_line(f"est cost : {_format_cost(s)}")
+
+
+def _handle_slash(
+    line: str, agent: Agent, ui: UI, pending_attachments: List[str]
+) -> Tuple[bool, Optional[str]]:
+    """Process a slash command.
+
+    Returns (handled, prompt_to_send).
+    If prompt_to_send is '__EXIT__', exit REPL.
+    """
+    parts = line.split(None, 1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd in ("/exit", "/quit", "/q"):
+        return True, "__EXIT__"
+    if cmd in ("/help", "/h", "/?"):
+        ui.write_line(_help_text(ui))
+        return True, None
+    if cmd == "/clear":
+        agent.session.clear()
+        agent.always_allowed.clear()
+        pending_attachments.clear()
+        ui.success("Conversation cleared.")
+        return True, None
+    if cmd == "/status":
+        _show_status(agent, ui)
+        return True, None
+    if cmd == "/cost":
+        _show_cost(agent, ui)
+        return True, None
+    if cmd == "/diff":
+        _show_git_diff(agent.workspace, ui)
+        return True, None
+    if cmd == "/model":
+        if not arg:
+            preset = agent.config.preset()
+            ui.info(f"Current model: {agent.config.model}")
+            if preset.suggested_models:
+                ui.write_line(ui.dim("  Suggested: " + ", ".join(preset.suggested_models)))
+        else:
+            agent.config.model = arg
+            agent.config.save()
+            ui.success(f"Model set to {arg}")
+        return True, None
+    if cmd == "/provider":
+        if not arg:
+            ui.info(f"Current provider: {agent.config.provider}")
+            for name, p in PROVIDERS.items():
+                has_key = "key ok" if agent.config.resolve_api_key(name) else ("no key needed" if not p.requires_key else "no key")
+                ui.write_line(f"  {ui.cyan(name.ljust(12))} {ui.dim(has_key)}")
+        else:
+            target = arg.lower()
+            if target not in PROVIDERS:
+                ui.error(f"Unknown provider '{target}'. Options: {', '.join(PROVIDERS)}")
+            else:
+                agent.config.provider = target
+                agent.config.model = PROVIDERS[target].default_model
+                agent.config.save()
+                ui.success(f"Switched to {target} / {agent.config.model}")
+                if PROVIDERS[target].requires_key and not agent.config.resolve_api_key(target):
+                    ui.warn(f"No API key set for {target}. Run /key {target}")
+        return True, None
+    if cmd == "/key":
+        target = arg.lower() if arg else agent.config.provider
+        if target not in PROVIDERS:
+            ui.error(f"Unknown provider '{target}'.")
+            return True, None
+        try:
+            new_key = getpass.getpass(f"API key for {target}: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            ui.write_line()
+            return True, None
+        if not new_key:
+            ui.warn("Unchanged.")
+            return True, None
+        agent.config.api_keys[target] = new_key
+        agent.config.save()
+        ui.success(f"Saved key for {target} ({_mask_key(new_key)})")
+        return True, None
+    if cmd == "/mode":
+        if not arg:
+            ui.info(f"Mode: {agent.config.mode} (options: ask, auto, yolo, plan)")
+        elif arg.lower() in ("ask", "auto", "yolo", "plan"):
+            agent.config.mode = arg.lower()
+            ui.success(f"Mode set to {agent.config.mode}")
+        else:
+            ui.error("Invalid mode. Choose: ask, auto, yolo, plan")
+        return True, None
+    if cmd == "/notify":
+        agent.config.notify_on_done = not agent.config.notify_on_done
+        agent.config.save()
+        ui.success(f"Notifications {'ON' if agent.config.notify_on_done else 'OFF'}")
+        return True, None
+    if cmd == "/compact":
+        try:
+            msg = agent.compact()
+            ui.success(msg)
+        except ProviderError as e:
+            ui.error(str(e))
+        return True, None
+    if cmd == "/save":
+        path = agent.session.save(arg or None)
+        ui.success(f"Saved session '{agent.session.name}' ({path.name})")
+        return True, None
+    if cmd == "/load":
+        if not arg:
+            ui.error("Usage: /load <session-name>")
+            return True, None
+        try:
+            agent.session = Session.load(arg)
+            ui.success(f"Loaded '{agent.session.name}' ({len(agent.session.messages)} msgs)")
+        except FileNotFoundError as e:
+            ui.error(str(e))
+        return True, None
+    if cmd == "/sessions":
+        items = list_sessions()
+        if not items:
+            ui.info("No saved sessions yet.")
+        else:
+            for item in items[:15]:
+                ui.write_line(
+                    f"  {ui.cyan(item['name'])} "
+                    + ui.dim(f"({item['messages']} msgs, {item['updated_at']})")
+                )
+        return True, None
+    if cmd == "/add":
+        if not arg:
+            ui.error("Usage: /add <file>")
+            return True, None
+        fpath = (agent.workspace / arg).resolve() if not Path(arg).is_absolute() else Path(arg).resolve()
+        if not fpath.is_file():
+            ui.error(f"File not found: {arg}")
+            return True, None
+        try:
+            text = fpath.read_text(encoding="utf-8", errors="replace")
+            if len(text) > 16000:
+                text = text[:16000] + "\n... [truncated]"
+            pending_attachments.append(f"<file path=\"{arg}\">\n{text}\n</file>")
+            ui.success(f"Attached {arg} ({len(text)} chars) to next message.")
+        except OSError as e:
+            ui.error(str(e))
+        return True, None
+    if cmd == "/copy":
+        text = agent.session.last_assistant_text()
+        if not text:
+            ui.warn("No assistant response to copy yet.")
+            return True, None
+        ok, method = ui.copy_to_clipboard(text)
+        if ok:
+            ui.success(f"Copied last reply ({len(text)} chars via {method}).")
+        else:
+            ui.warn("No clipboard tool available. Install termux-api for termux-clipboard-set.")
+        return True, None
+    if cmd == "/paste":
+        ok, text = ui.paste_from_clipboard()
+        if not ok:
+            ui.warn("No clipboard tool available. Install termux-api for termux-clipboard-get.")
+            return True, None
+        text = text.strip()
+        if not text:
+            ui.warn("Clipboard is empty.")
+            return True, None
+        ui.info(f"Using clipboard ({len(text)} chars).")
+        return True, text
+
+    ui.warn(f"Unknown command: {cmd} (try /help)")
+    return True, None
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pc",
+        description="PocketCode: lightweight mobile coding CLI for Termux using your own API keys.",
+    )
+    parser.add_argument(
+        "prompt",
+        nargs="*",
+        help="Prompt text for one-shot mode, or subcommand: setup | config | providers | sessions",
+    )
+    parser.add_argument("-p", "--provider", choices=sorted(PROVIDERS.keys()), help="API provider preset")
+    parser.add_argument("-m", "--model", help="Model identifier")
+    parser.add_argument("--base-url", help="Override API base URL")
+    parser.add_argument("--mode", choices=["ask", "auto", "yolo", "plan"], help="Permission mode")
+    parser.add_argument("-y", "--yes", action="store_true", help="Auto-approve all tools (same as --mode yolo)")
+    parser.add_argument("-r", "--resume", metavar="SESSION", help="Resume a saved session")
+    parser.add_argument("-d", "--dir", metavar="PATH", help="Workspace directory (default: cwd)")
+    parser.add_argument("--max-steps", type=int, help="Max agent tool-use steps per turn")
+    parser.add_argument("--no-stream", action="store_true", help="Disable SSE streaming output")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+    parser.add_argument("--json", action="store_true", help="Output JSON result in one-shot mode")
+    parser.add_argument("--version", action="version", version=f"pocketcode {__version__}")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    color = False if (args.no_color or args.json) else None
+    ui = UI(color=color)
+    config = load_config()
+
+    if args.provider:
+        config.provider = args.provider
+        if not args.model:
+            config.model = PROVIDERS[args.provider].default_model
+    if args.model:
+        config.model = args.model
+    if args.base_url:
+        config.base_urls[config.provider] = args.base_url.rstrip("/")
+    if args.mode:
+        config.mode = args.mode
+    if args.yes:
+        config.mode = "yolo"
+    if args.max_steps and args.max_steps > 0:
+        config.max_steps = args.max_steps
+    if args.no_stream:
+        config.stream = False
+
+    workspace = Path(args.dir).expanduser().resolve() if args.dir else Path.cwd().resolve()
+    if not workspace.is_dir():
+        ui.error(f"Workspace directory not found: {workspace}")
+        return 1
+
+    # Check single-word utility subcommands
+    prompt_words = args.prompt or []
+    if len(prompt_words) == 1 and prompt_words[0] in ("setup", "config", "providers", "sessions"):
+        sub = prompt_words[0]
+        if sub == "setup":
+            return 0 if run_setup_wizard(config, ui) else 1
+        if sub == "config":
+            ui.write_line(f"config   : {config_path()}")
+            ui.write_line(f"provider : {config.provider}")
+            ui.write_line(f"model    : {config.model}")
+            ui.write_line(f"base_url : {config.resolve_base_url()}")
+            ui.write_line(f"api_key  : {_mask_key(config.resolve_api_key())} [{config.key_source()}]")
+            ui.write_line(f"mode     : {config.mode}")
+            ui.write_line(f"termux   : {is_termux()}")
+            return 0
+        if sub == "providers":
+            for name, p in PROVIDERS.items():
+                mark = "*" if name == config.provider else " "
+                status = "ready" if (agent_key := config.resolve_api_key(name)) or not p.requires_key else "missing key"
+                extra = f" ({_mask_key(agent_key)})" if agent_key else ""
+                ui.write_line(f" {mark} {ui.cyan(name.ljust(12))} {p.label.ljust(26)} {ui.dim(status + extra)}")
+            return 0
+        if sub == "sessions":
+            items = list_sessions()
+            if not items:
+                ui.info("No saved sessions.")
+            else:
+                for item in items:
+                    ui.write_line(
+                        f"  {ui.cyan(item['name'])} "
+                        + ui.dim(f"({item['turns']} turns, {item['messages']} msgs, {item['updated_at']})")
+                    )
+            return 0
+
+    # Read piped stdin if available
+    piped_input = ""
+    if not sys.stdin.isatty():
+        piped_input = sys.stdin.read().strip()
+
+    one_shot_prompt = " ".join(prompt_words).strip()
+    if piped_input:
+        if one_shot_prompt:
+            one_shot_prompt = f"{one_shot_prompt}\n\n<stdin>\n{piped_input}\n</stdin>"
+        else:
+            one_shot_prompt = piped_input
+
+    # Load or create session
+    session = Session(workspace=str(workspace))
+    if args.resume:
+        try:
+            session = Session.load(args.resume)
+        except FileNotFoundError as e:
+            ui.error(str(e))
+            return 1
+
+    # One-shot mode
+    if one_shot_prompt:
+        if config.preset().requires_key and not config.resolve_api_key():
+            ui.error(
+                f"No API key configured for '{config.provider}'. "
+                f"Run `pc setup` or set {config.preset().env_var}."
+            )
+            return 1
+
+        if args.json:
+            config.stream = False
+            devnull = open(os.devnull, "w")
+            try:
+                agent = Agent(
+                    config=config,
+                    ui=UI(color=False, stream=devnull),
+                    workspace=workspace,
+                    session=session,
+                    non_interactive=True,
+                )
+                res = agent.run_turn(one_shot_prompt)
+            finally:
+                devnull.close()
+            print(
+                json.dumps(
+                    {
+                        "text": res.text,
+                        "steps": res.steps,
+                        "interrupted": res.interrupted,
+                        "error": res.error,
+                        "input_tokens": res.turn_input_tokens,
+                        "output_tokens": res.turn_output_tokens,
+                        "estimated_cost": round(agent.session.estimated_cost, 6),
+                    }
+                )
+            )
+            return 1 if res.error else 0
+
+        agent = Agent(
+            config=config,
+            ui=ui,
+            workspace=workspace,
+            session=session,
+            non_interactive=not sys.stdin.isatty(),
+        )
+        res = agent.run_turn(one_shot_prompt)
+        if res.error:
+            ui.error(res.error)
+            return 1
+        return 130 if res.interrupted else 0
+
+    # Interactive REPL mode
+    if config.preset().requires_key and not config.resolve_api_key():
+        ui.warn("No API key found yet. Launching quick setup...")
+        if not run_setup_wizard(config, ui):
+            return 1
+
+    _setup_readline()
+    agent = Agent(config=config, ui=ui, workspace=workspace, session=session, non_interactive=False)
+
+    ui.header(
+        version=__version__,
+        provider=config.provider,
+        model=config.model,
+        mode=config.mode,
+        cwd_label=_short_cwd(workspace),
+        termux=is_termux(),
+    )
+    if args.resume:
+        ui.info(f"Resumed session '{session.name}' ({len(session.messages)} msgs)")
+
+    pending_attachments: List[str] = []
+    prompt_str = _prompt_str(ui)
+
+    try:
+        while True:
+            try:
+                user_line = input(prompt_str).strip()
+            except EOFError:
+                ui.write_line()
+                break
+            except KeyboardInterrupt:
+                ui.write_line()
+                ui.write_line(ui.dim("Tap Ctrl+D or type /exit to quit."))
+                continue
+
+            if not user_line:
+                continue
+
+            if user_line.startswith("/"):
+                _handled, follow_up = _handle_slash(user_line, agent, ui, pending_attachments)
+                if follow_up == "__EXIT__":
+                    break
+                if follow_up is None:
+                    continue
+                user_line = follow_up
+
+            if pending_attachments:
+                user_line = "\n\n".join(pending_attachments) + "\n\n" + user_line
+                pending_attachments.clear()
+
+            res = agent.run_turn(user_line)
+            if res.error:
+                ui.error(res.error)
+            elif not res.interrupted:
+                tok = res.turn_input_tokens + res.turn_output_tokens
+                if tok > 0:
+                    ui.write_line(
+                        ui.dim(
+                            f"  [{res.turn_input_tokens:,}↑ {res.turn_output_tokens:,}↓ · "
+                            f"session {_format_cost(agent.session)}]"
+                        )
+                    )
+            ui.write_line()
+    finally:
+        _save_readline()
+
+    if agent.session.messages:
+        ui.write_line(ui.dim(f"Bye! ({agent.session.turns} turns, {_format_cost(agent.session)})"))
+    return 0

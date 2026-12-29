@@ -1,0 +1,395 @@
+"""Comprehensive unit & integration tests for PocketCode."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+from pocketcode.agent import Agent
+from pocketcode.cli import main as cli_main
+from pocketcode.config import Config, load_config
+from pocketcode.providers import ModelResponse, ProviderError, ToolCall, Usage, complete
+from pocketcode.session import Session, find_project_instructions, list_sessions
+from pocketcode.tools import execute_tool, preview_tool_call, summarize_tool_call
+from pocketcode.ui import UI
+
+
+class TestConfig(unittest.TestCase):
+    def test_save_and_load_with_secure_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            cfg = Config(
+                provider="openrouter",
+                model="anthropic/claude-sonnet-4.5",
+                api_keys={"openrouter": "sk-or-test-12345"},
+                mode="auto",
+                notify_on_done=True,
+            )
+            cfg.save(path)
+            mode = stat.S_IMODE(path.stat().st_mode)
+            self.assertEqual(mode, 0o600)
+
+            loaded = load_config(path)
+            self.assertEqual(loaded.provider, "openrouter")
+            self.assertEqual(loaded.model, "anthropic/claude-sonnet-4.5")
+            self.assertEqual(loaded.api_keys["openrouter"], "sk-or-test-12345")
+            self.assertEqual(loaded.mode, "auto")
+            self.assertTrue(loaded.notify_on_done)
+
+    def test_env_var_precedence(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ANTHROPIC_API_KEY": "sk-ant-env",
+                "POCKETCODE_API_KEY": "sk-override",
+            },
+            clear=False,
+        ):
+            cfg = Config(provider="anthropic", api_keys={"anthropic": "sk-config"})
+            self.assertEqual(cfg.resolve_api_key(), "sk-override")
+            self.assertEqual(cfg.key_source(), "env:POCKETCODE_API_KEY")
+            self.assertEqual(cfg.resolve_api_key("anthropic"), "sk-ant-env")
+
+    def test_cost_estimation(self):
+        cfg = Config(provider="anthropic", model="claude-sonnet-4-5")
+        cost = cfg.estimate_cost("claude-sonnet-4-5", 1_000_000, 100_000)
+        self.assertAlmostEqual(cost, 4.5, places=4)
+        self.assertIsNone(cfg.estimate_cost("unknown-custom-model", 100, 100))
+
+
+class TestTools(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_write_read_edit_cycle_and_preview(self):
+        w = execute_tool("write_file", {"path": "sub/app.py", "content": "a = 1\nb = 2\n"}, self.ws)
+        self.assertFalse(w.is_error)
+
+        r = execute_tool("read_file", {"path": "sub/app.py", "start_line": 1, "end_line": 10}, self.ws)
+        self.assertFalse(r.is_error)
+        self.assertIn("1|a = 1", r.content)
+        self.assertIn("2|b = 2", r.content)
+
+        prev = preview_tool_call("edit_file", {"path": "sub/app.py", "old_text": "b = 2", "new_text": "b = 42"}, self.ws)
+        self.assertIn("-b = 2", prev)
+        self.assertIn("+b = 42", prev)
+
+        e = execute_tool("edit_file", {"path": "sub/app.py", "old_text": "b = 2", "new_text": "b = 42"}, self.ws)
+        self.assertFalse(e.is_error)
+        self.assertIn("b = 42", (self.ws / "sub/app.py").read_text())
+
+        # Ambiguous edit must fail when replace_all is false
+        execute_tool("write_file", {"path": "dup.txt", "content": "x\nx\n"}, self.ws)
+        bad = execute_tool("edit_file", {"path": "dup.txt", "old_text": "x", "new_text": "y"}, self.ws)
+        self.assertTrue(bad.is_error)
+        ok_all = execute_tool(
+            "edit_file",
+            {"path": "dup.txt", "old_text": "x", "new_text": "y", "replace_all": True},
+            self.ws,
+        )
+        self.assertFalse(ok_all.is_error)
+        self.assertEqual((self.ws / "dup.txt").read_text(), "y\ny\n")
+
+    def test_list_search_and_run_command(self):
+        (self.ws / "hello.py").write_text("def greet():\n    return 'hi pocket'\n")
+        (self.ws / "node_modules").mkdir()
+        (self.ws / "node_modules" / "ignored.js").write_text("hi pocket")
+
+        listed = execute_tool("list_files", {"path": ".", "depth": 2}, self.ws)
+        self.assertIn("hello.py", listed.content)
+        self.assertNotIn("node_modules", listed.content)
+
+        found = execute_tool("search_text", {"pattern": "hi pocket"}, self.ws)
+        self.assertFalse(found.is_error)
+        self.assertIn("hello.py:2:", found.content)
+
+        cmd = execute_tool("run_command", {"command": "echo ok_termux"}, self.ws)
+        self.assertFalse(cmd.is_error)
+        self.assertIn("ok_termux", cmd.content)
+
+        fail = execute_tool("run_command", {"command": "exit 3"}, self.ws)
+        self.assertTrue(fail.is_error)
+        self.assertIn("exit_code=3", fail.content)
+
+        self.assertIn("read app.py", summarize_tool_call("read_file", {"path": "app.py"}))
+
+
+class TestSessionAndInstructions(unittest.TestCase):
+    def test_project_instructions_and_session_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            ws.mkdir()
+            (ws / "CLAUDE.md").write_text("Always use unittest.\n")
+            instructions = find_project_instructions(ws)
+            self.assertIsNotNone(instructions)
+            self.assertIn("Always use unittest.", instructions)
+
+            sdir = Path(tmp) / "sessions"
+            s = Session(workspace=str(ws))
+            s.messages.append({"role": "user", "content": "hi"})
+            s.messages.append({"role": "assistant", "content": "hello"})
+            s.turns = 1
+            s.record_usage(Config(model="gpt-4.1"), 1000, 500)
+            s.save("demo-chat", directory=sdir)
+
+            items = list_sessions(directory=sdir)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["name"], "demo-chat")
+
+            loaded = Session.load("demo-chat", directory=sdir)
+            self.assertEqual(loaded.last_assistant_text(), "hello")
+            self.assertEqual(loaded.input_tokens, 1000)
+
+
+class TestStreamingProvidersAndAgent(unittest.TestCase):
+    def _start_server(self, handler_cls):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, f"http://127.0.0.1:{port}"
+
+    def test_anthropic_sse_streaming_and_tool_call(self):
+        captured = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                captured["path"] = self.path
+                captured["api_key"] = self.headers.get("x-api-key")
+                captured["body"] = json.loads(self.rfile.read(length))
+                events = [
+                    ("message_start", {"type": "message_start", "message": {"usage": {"input_tokens": 120, "output_tokens": 1}}}),
+                    ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                    ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Checking "}}),
+                    ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "file..."}}),
+                    ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                    ("content_block_start", {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "tu_1", "name": "read_file", "input": {}}}),
+                    ("content_block_delta", {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"path":'}}),
+                    ("content_block_delta", {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '"a.py"}'}}),
+                    ("content_block_stop", {"type": "content_block_stop", "index": 1}),
+                    ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 45}}),
+                    ("message_stop", {"type": "message_stop"}),
+                ]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for ev, data in events:
+                    self.wfile.write(f"event: {ev}\ndata: {json.dumps(data)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+        server, base_url = self._start_server(Handler)
+        try:
+            cfg = Config(
+                provider="anthropic",
+                model="claude-sonnet-4-5",
+                api_keys={"anthropic": "sk-ant-mock"},
+                base_urls={"anthropic": base_url},
+            )
+            chunks = []
+            resp = complete(
+                cfg,
+                "sys",
+                [{"role": "user", "content": "hi"}],
+                [],
+                on_text_delta=chunks.append,
+                stream=True,
+            )
+            self.assertEqual(captured["path"], "/v1/messages")
+            self.assertEqual(captured["api_key"], "sk-ant-mock")
+            self.assertEqual("".join(chunks), "Checking file...")
+            self.assertEqual(resp.text, "Checking file...")
+            self.assertEqual(len(resp.tool_calls), 1)
+            self.assertEqual(resp.tool_calls[0].name, "read_file")
+            self.assertEqual(resp.tool_calls[0].arguments, {"path": "a.py"})
+            self.assertEqual(resp.usage.input_tokens, 120)
+            self.assertEqual(resp.usage.output_tokens, 45)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_openai_sse_streaming_and_stream_options_retry(self):
+        attempts = {"count": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                attempts["count"] += 1
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length))
+                if "stream_options" in body:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": {"message": "Unknown parameter: stream_options"}}).encode())
+                    return
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                frames = [
+                    {"choices": [{"delta": {"content": "Hi "}, "finish_reason": None}]},
+                    {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_9", "function": {"name": "list_", "arguments": '{"path":'}}]}, "finish_reason": None}]},
+                    {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "files", "arguments": '"."}'}}]}, "finish_reason": "tool_calls"}]},
+                    {"choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 20}},
+                ]
+                for fr in frames:
+                    self.wfile.write(f"data: {json.dumps(fr)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server, base_url = self._start_server(Handler)
+        try:
+            cfg = Config(
+                provider="custom",
+                model="local-coder",
+                base_urls={"custom": f"{base_url}/v1"},
+            )
+            deltas = []
+            resp = complete(
+                cfg,
+                "sys",
+                [{"role": "user", "content": "list"}],
+                [],
+                on_text_delta=deltas.append,
+                stream=True,
+            )
+            self.assertEqual(attempts["count"], 2)
+            self.assertEqual(resp.text, "Hi ")
+            self.assertEqual(resp.tool_calls[0].id, "call_9")
+            self.assertEqual(resp.tool_calls[0].name, "list_files")
+            self.assertEqual(resp.tool_calls[0].arguments, {"path": "."})
+            self.assertEqual(resp.usage.input_tokens, 50)
+            self.assertEqual(resp.usage.output_tokens, 20)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_agent_loop_plan_mode_and_yolo_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "note.txt").write_text("old value\n")
+
+            # Plan mode blocks write_file even if model tries to call it
+            seq_plan = iter(
+                [
+                    ModelResponse(tool_calls=[ToolCall(id="1", name="write_file", arguments={"path": "note.txt", "content": "hacked"})]),
+                    ModelResponse(text="I will edit note.txt once approved."),
+                ]
+            )
+            buf = io.StringIO()
+            agent = Agent(
+                config=Config(mode="plan", stream=False),
+                ui=UI(color=False, stream=buf),
+                workspace=ws,
+                completion_fn=lambda *a, **kw: next(seq_plan),
+            )
+            res = agent.run_turn("update note")
+            self.assertEqual((ws / "note.txt").read_text(), "old value\n")
+            self.assertIn("blocked (plan mode)", buf.getvalue())
+            self.assertEqual(res.steps, 2)
+
+            # Yolo mode applies edit_file and completes cleanly
+            seq_yolo = iter(
+                [
+                    ModelResponse(
+                        tool_calls=[ToolCall(id="2", name="edit_file", arguments={"path": "note.txt", "old_text": "old", "new_text": "new"})],
+                        usage=Usage(10, 5),
+                    ),
+                    ModelResponse(text="Updated note.txt.", usage=Usage(15, 4)),
+                ]
+            )
+            agent.config.mode = "yolo"
+            agent._complete = lambda *a, **kw: next(seq_yolo)
+            res2 = agent.run_turn("apply edit")
+            self.assertEqual((ws / "note.txt").read_text(), "new value\n")
+            self.assertEqual(res2.text, "Updated note.txt.")
+            self.assertEqual(res2.turn_input_tokens, 25)
+            self.assertEqual(res2.turn_output_tokens, 9)
+
+    def test_cli_json_oneshot_end_to_end(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                payload = {
+                    "choices": [{"message": {"content": "Hello from Termux mock!"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 6},
+                }
+                self.wfile.write(json.dumps(payload).encode())
+
+        server, base_url = self._start_server(Handler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                env = os.environ.copy()
+                env["XDG_CONFIG_HOME"] = tmp
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pocketcode",
+                        "-p",
+                        "custom",
+                        "-m",
+                        "mock-model",
+                        "--base-url",
+                        f"{base_url}/v1",
+                        "--json",
+                        "say hello",
+                    ],
+                    cwd="/home/antigravity/pocketcode",
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                out = json.loads(proc.stdout)
+                self.assertEqual(out["text"], "Hello from Termux mock!")
+                self.assertEqual(out["input_tokens"], 11)
+                self.assertEqual(out["output_tokens"], 6)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_cli_config_subcommand_and_missing_key_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_CONFIG_HOME": tmp, "ANTHROPIC_API_KEY": "", "POCKETCODE_API_KEY": ""},
+                clear=False,
+            ), mock.patch.object(sys, "stdin", io.StringIO("")):
+                rc = cli_main(["config"])
+                self.assertEqual(rc, 0)
+                rc_err = cli_main(["-p", "anthropic", "hello"])
+                self.assertEqual(rc_err, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

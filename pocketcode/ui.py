@@ -1,0 +1,237 @@
+"""Mobile-first ANSI UI, diff rendering, prompts, and Termux helpers."""
+
+from __future__ import annotations
+
+import base64
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+from typing import Optional, Tuple
+
+
+class UI:
+    def __init__(self, color: Optional[bool] = None, stream=None, err_stream=None):
+        self.out = stream or sys.stdout
+        self.err = err_stream or sys.stderr
+        if color is None:
+            no_color = os.environ.get("NO_COLOR") is not None
+            is_tty = hasattr(self.out, "isatty") and self.out.isatty()
+            self.color = is_tty and not no_color
+        else:
+            self.color = color
+
+    def width(self) -> int:
+        try:
+            cols = shutil.get_terminal_size((60, 24)).columns
+        except OSError:
+            cols = 60
+        return max(32, min(cols, 120))
+
+    def c(self, text: str, code: str) -> str:
+        if not self.color:
+            return text
+        return f"\033[{code}m{text}\033[0m"
+
+    def bold(self, text: str) -> str:
+        return self.c(text, "1")
+
+    def dim(self, text: str) -> str:
+        return self.c(text, "2")
+
+    def green(self, text: str) -> str:
+        return self.c(text, "32")
+
+    def red(self, text: str) -> str:
+        return self.c(text, "31")
+
+    def yellow(self, text: str) -> str:
+        return self.c(text, "33")
+
+    def cyan(self, text: str) -> str:
+        return self.c(text, "36")
+
+    def magenta(self, text: str) -> str:
+        return self.c(text, "35")
+
+    def rule(self, char: str = "─") -> None:
+        w = self.width()
+        self.write_line(self.dim(char * min(w, 60)))
+
+    def write(self, text: str) -> None:
+        self.out.write(text)
+        self.out.flush()
+
+    def write_line(self, text: str = "") -> None:
+        self.out.write(text + "\n")
+        self.out.flush()
+
+    def error(self, text: str) -> None:
+        self.err.write(self.red("✗ ") + text + "\n")
+        self.err.flush()
+
+    def info(self, text: str) -> None:
+        self.write_line(self.cyan("ℹ ") + text)
+
+    def success(self, text: str) -> None:
+        self.write_line(self.green("✓ ") + text)
+
+    def warn(self, text: str) -> None:
+        self.write_line(self.yellow("! ") + text)
+
+    def header(
+        self,
+        version: str,
+        provider: str,
+        model: str,
+        mode: str,
+        cwd_label: str,
+        termux: bool,
+    ) -> None:
+        w = self.width()
+        tag = " [termux]" if termux else ""
+        title = self.bold(self.cyan("PocketCode")) + self.dim(f" v{version}{tag}")
+        self.write_line(title)
+        meta = f"{provider}/{model} · mode:{mode}"
+        if len(meta) > w:
+            meta = f"{model} · {mode}"
+        self.write_line(self.dim(meta))
+        self.write_line(self.dim(f"dir: {cwd_label}"))
+        self.write_line(self.dim("Type /help for commands, Ctrl+D to quit."))
+        self.rule()
+
+    def tool_start(self, summary: str, is_write: bool = False, is_exec: bool = False) -> None:
+        if is_exec:
+            badge = self.yellow("▸ ")
+        elif is_write:
+            badge = self.magenta("✎ ")
+        else:
+            badge = self.cyan("● ")
+        self.write_line(badge + self.bold(summary))
+
+    def tool_done(self, summary: str, is_error: bool = False) -> None:
+        if is_error:
+            self.write_line("  " + self.red(f"✗ {summary or 'error'}"))
+        else:
+            self.write_line("  " + self.dim(f"└ {summary or 'ok'}"))
+
+    def render_diff_or_preview(self, text: str) -> None:
+        if not text:
+            return
+        max_w = max(30, self.width() - 2)
+        lines = text.splitlines()
+        self.write_line(self.dim("  ┌ preview"))
+        for line in lines:
+            clipped = line if len(line) <= max_w else line[: max_w - 1] + "…"
+            if line.startswith("+") and not line.startswith("+++"):
+                self.write_line("  " + self.green(clipped))
+            elif line.startswith("-") and not line.startswith("---"):
+                self.write_line("  " + self.red(clipped))
+            elif line.startswith("@@"):
+                self.write_line("  " + self.cyan(clipped))
+            else:
+                self.write_line("  " + self.dim(clipped))
+        self.write_line(self.dim("  └"))
+
+    def confirm_tool(self, tool_name: str, summary: str, preview: str) -> Tuple[str, str]:
+        """Prompt user for mobile-friendly approval.
+
+        Returns (decision, note) where decision is one of:
+        'yes', 'no', 'always', 'note'.
+        """
+        self.render_diff_or_preview(preview)
+        prompt = (
+            f"  Allow {self.bold(tool_name)}? "
+            f"[{self.green('y')}]es [{self.red('n')}]o [{self.cyan('a')}]lways [s]kip+note: "
+        )
+        while True:
+            try:
+                self.write(prompt)
+                raw = sys.stdin.readline()
+                if not raw:
+                    return ("no", "")
+                ans = raw.strip().lower()
+            except KeyboardInterrupt:
+                self.write_line()
+                return ("no", "")
+            if ans in ("y", "yes", ""):
+                return ("yes", "")
+            if ans in ("n", "no"):
+                return ("no", "")
+            if ans in ("a", "always"):
+                return ("always", "")
+            if ans in ("s", "skip", "e"):
+                try:
+                    self.write("  Note to model: ")
+                    note = sys.stdin.readline().strip()
+                except KeyboardInterrupt:
+                    self.write_line()
+                    note = ""
+                return ("note", note)
+            self.write_line(self.dim("  Tap y, n, a, or s."))
+
+    def print_wrapped(self, text: str, prefix: str = "") -> None:
+        w = max(30, self.width() - len(prefix))
+        for para in text.splitlines():
+            if not para.strip():
+                self.write_line()
+                continue
+            for line in textwrap.wrap(para, width=w, replace_whitespace=False, drop_whitespace=False):
+                self.write_line(prefix + line)
+
+    def copy_to_clipboard(self, text: str) -> Tuple[bool, str]:
+        """Copy text via termux-clipboard-set, xclip/xsel/pbcopy, or OSC 52 fallback."""
+        candidates = [
+            (["termux-clipboard-set"], "termux-clipboard-set"),
+            (["pbcopy"], "pbcopy"),
+            (["wl-copy"], "wl-copy"),
+            (["xclip", "-selection", "clipboard"], "xclip"),
+            (["xsel", "--clipboard", "--input"], "xsel"),
+        ]
+        for cmd, name in candidates:
+            if shutil.which(cmd[0]):
+                try:
+                    subprocess.run(cmd, input=text, text=True, check=True, timeout=5)
+                    return True, name
+                except (subprocess.SubprocessError, OSError):
+                    continue
+        # OSC 52 terminal clipboard escape sequence fallback
+        if hasattr(self.out, "isatty") and self.out.isatty():
+            encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            self.out.write(f"\033]52;c;{encoded}\a")
+            self.out.flush()
+            return True, "OSC 52"
+        return False, "none"
+
+    def paste_from_clipboard(self) -> Tuple[bool, str]:
+        """Read text from termux-clipboard-get or desktop clipboard tools."""
+        candidates = [
+            ["termux-clipboard-get"],
+            ["pbpaste"],
+            ["wl-paste", "-n"],
+            ["xclip", "-selection", "clipboard", "-o"],
+            ["xsel", "--clipboard", "--output"],
+        ]
+        for cmd in candidates:
+            if shutil.which(cmd[0]):
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=5)
+                    return True, proc.stdout
+                except (subprocess.SubprocessError, OSError):
+                    continue
+        return False, ""
+
+    def notify(self, title: str, content: str) -> None:
+        """Fire a Termux notification if termux-api is installed."""
+        if not shutil.which("termux-notification"):
+            return
+        try:
+            subprocess.run(
+                ["termux-notification", "--title", title, "--content", content[:160]],
+                timeout=5,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (subprocess.SubprocessError, OSError):
+            pass
