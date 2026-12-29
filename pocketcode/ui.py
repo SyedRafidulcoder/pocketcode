@@ -97,55 +97,98 @@ class UI:
 
     def banner(self, version: str, termux: bool = False) -> None:
         w = self.width()
-        tag = " [termux]" if termux else ""
-        # Cyan -> sky blue -> indigo -> purple -> magenta
+        env = "termux" if termux else "mobile cli"
+        # Cyan -> sky blue -> indigo -> purple -> magenta (256-color, stripped when color=False)
         palette_top = (51, 45, 39, 75, 99, 135)
         palette_bot = (45, 39, 75, 99, 141, 177)
         phone_color = "38;5;51"
 
-        if w >= 38:
+        self.write_line()
+        if w >= 63:
             phone = [
-                "  ┌─────┐  ",
-                "  │ ❯_  │  ",
-                "  │ ··· │  ",
-                "  └─[○]─┘  ",
+                " .-----. ",
+                " | >_  | ",
+                " | ... | ",
+                " |_____| ",
+                " '-(o)-' ",
             ]
             word = [
-                "█▀█ █▀█ █▀▀ █▄▀ █▀▀ ▀█▀",
-                "█▀▀ █▄█ █▄▄ █░█ ██▄ ░█░",
-                f"█▀▀ █▀█ █▀▄ █▀▀  v{version}",
-                f"█▄▄ █▄█ █▄▀ ██▄  {'termux' if termux else 'mobile cli'}",
+                r"  ____            _        _    ____          _      ",
+                r" |  _ \ ___   ___| | _____| |_ / ___|___   __| | ___ ",
+                " | |_) / _ \\ / __| |/ / _ \\ __| |   / _ \\ / _` |/ _ \\",
+                r" |  __/ (_) | (__|   <  __/ |_| |__| (_) | (_| |  __/",
+                r" |_|   \___/ \___|_|\_\___|\__|\____\___/ \__,_|\___|",
             ]
-            self.write_line()
             for idx, (ph, wd) in enumerate(zip(phone, word)):
                 pal = palette_top if idx < 2 else palette_bot
                 if idx == 1 and self.color:
-                    ph_styled = (
-                        self.c("  │ ", phone_color)
-                        + self.bold(self.green("❯_"))
-                        + self.c("  │  ", phone_color)
-                    )
+                    ph_s = self.c(" | ", phone_color) + self.bold(self.green(">_")) + self.c("  | ", phone_color)
                 else:
-                    ph_styled = self.c(ph, phone_color)
-                if idx >= 2:
-                    # Keep version/tag subtle next to the block letters
-                    art_part, meta_part = wd[:16], wd[16:]
-                    wd_styled = self._gradient_line(art_part, pal) + self.dim(meta_part)
+                    ph_s = self.c(ph, phone_color)
+                self.write_line(ph_s + self._gradient_line(wd, pal))
+            self.write_line(self.dim(f"          pocket coding agent  *  v{version}  *  {env}"))
+        elif w >= 43:
+            phone = [
+                " .-----. ",
+                " | >_  | ",
+                " | ... | ",
+                " |_____| ",
+                " '-(o)-' ",
+            ]
+            word = [
+                r"  ___   ___   ___ _  ______ _____ ",
+                r" | _ \ / _ \ / __| |/ / __|_   _| ",
+                r" |  _/| (_) | (__| ' <| _|  | |   ",
+                r" |_|   \___/ \___|_|\_\___| |_|   ",
+            ]
+            for idx, (ph, wd) in enumerate(zip(phone[:4], word)):
+                pal = palette_top if idx < 2 else palette_bot
+                if idx == 1 and self.color:
+                    ph_s = self.c(" | ", phone_color) + self.bold(self.green(">_")) + self.c("  | ", phone_color)
                 else:
-                    wd_styled = self._gradient_line(wd, pal)
-                self.write_line(ph_styled + wd_styled)
-            self.write_line()
-        else:
-            self.write_line()
-            self.write_line(self.c("  ┌───┐  ", phone_color) + self._gradient_line("POCKET", palette_top))
+                    ph_s = self.c(ph, phone_color)
+                self.write_line(ph_s + self._gradient_line(wd, pal))
             self.write_line(
-                self.c("  │", phone_color)
-                + self.bold(self.green("❯_"))
-                + self.c(" │  ", phone_color)
-                + self._gradient_line("CODE", palette_bot)
+                self.c(phone[4], phone_color)
+                + self._gradient_line("  C O D E", palette_bot)
+                + self.dim(f"  *  v{version}  *  {env}")
             )
-            self.write_line(self.c("  └[○]┘  ", phone_color) + self.dim(f"v{version}{tag}"))
-            self.write_line()
+        else:
+            rows = [
+                (" .---. ", r" ____   ____ "),
+                (" |>_ | ", r"|  _ \ / ___|"),
+                (" |...| ", r"| |_) | |    "),
+                (" '(o)' ", r"|  __/| |___ "),
+                ("       ", r"|_|    \____|"),
+            ]
+            for idx, (ph, wd) in enumerate(rows):
+                pal = palette_top if idx < 2 else palette_bot
+                if idx == 1 and self.color:
+                    ph_s = self.c(" |", phone_color) + self.bold(self.green(">_")) + self.c(" | ", phone_color)
+                else:
+                    ph_s = self.c(ph, phone_color)
+                self.write_line(ph_s + self._gradient_line(wd, pal))
+            self.write_line(self.dim(f" PocketCode v{version} [{env}]"))
+        self.write_line()
+
+    def show_todos(self, todos: list) -> None:
+        if not todos:
+            self.info("No tasks yet.")
+            return
+        self.write_line(self.bold("Tasks:"))
+        for item in todos:
+            status = str(item.get("status", "pending")).lower()
+            text = str(item.get("text", "")).strip()
+            if status == "done":
+                badge = self.green("[x]")
+                label = self.dim(text)
+            elif status == "in_progress":
+                badge = self.yellow("[*]")
+                label = self.bold(text)
+            else:
+                badge = self.dim("[ ]")
+                label = text
+            self.write_line(f"  {badge} {label}")
 
     def header(
         self,

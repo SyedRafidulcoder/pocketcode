@@ -40,10 +40,12 @@ pc
 # 2. Whenever you want AI chat, add a key inside pc with /key or /setup:
 pc setup
 
-# 3. One-shot & piped commands (requires API key, or local Ollama)
+# 3. One-shot, piped commands, and quick resume
 pc "explain this codebase"
+pc "explain @src/main.py"
 git diff | pc "review this diff for bugs"
 pc -y "add unit tests for utils.py and run pytest"
+pc -c    # resume most recent session in this repo
 ```
 
 ## Environment Variables (Alternative to `pc setup`)
@@ -69,10 +71,19 @@ Keys saved by `pc setup` live at `~/.config/pocketcode/config.json` with `chmod 
 
 Switch anytime with `/mode plan`, `/mode ask`, `/mode auto`, or `/mode yolo`.
 
-## Slash Commands
+## Slash Commands & Shortcuts
 
 | Command | Action |
 |---|---|
+| `!command` | Run a shell command directly *(no API key needed)* |
+| `@file` / `@dir/` | Inline file or folder listing directly in a prompt |
+| `Tab` | Autocomplete `/commands` and `@paths` |
+| `/init` | Generate a tailored `POCKETCODE.md` *(no API key needed)* |
+| `/memory [note]` | View or append rules to `POCKETCODE.md` / `CLAUDE.md` |
+| `/review` | Focused AI code review of `git diff HEAD` |
+| `/undo` | Roll back the last AI file edit or created file |
+| `/todos` | Show the live multi-step task checklist |
+| `/permissions [clear]` | View or reset session auto-approved tools |
 | `/help` | Show commands |
 | `/setup` | Open interactive provider & API key setup |
 | `/key [id]` | Update API key securely |
@@ -88,12 +99,13 @@ Switch anytime with `/mode plan`, `/mode ask`, `/mode auto`, or `/mode yolo`.
 | `/status` | Show provider, model, key source, tokens |
 | `/cost` | Detailed token & estimated cost breakdown |
 | `/compact` | Summarize history *(requires API key)* |
-| `/save [name]` | Save current session |
-| `/load <name>` | Resume a saved session |
+| `/save [name]` | Save current session *(auto-saves on exit)* |
+| `/load <name>` | Resume a saved session *(or `pc -c` for latest)* |
 | `/sessions` | List saved sessions |
 | `/copy` | Copy last reply (`termux-clipboard-set` / OSC 52) |
 | `/paste` | Send clipboard text as prompt |
 | `/notify` | Toggle `termux-notification` on long tasks |
+| `/banner` | Replay the pure-ASCII startup banner |
 | `/clear` | Reset conversation |
 | `/exit` | Quit (`Ctrl+D` also works) |
 

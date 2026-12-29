@@ -455,6 +455,135 @@ class TestStreamingProvidersAndAgent(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertIn("API key required", payload["error"])
 
+    def test_pure_ascii_banners_fit_all_widths(self):
+        for cols in (80, 50, 36):
+            buf = io.StringIO()
+            ui = UI(color=False, stream=buf)
+            with mock.patch.object(ui, "width", return_value=cols):
+                ui.banner("0.1.0", termux=True)
+            lines = [ln for ln in buf.getvalue().splitlines() if ln]
+            self.assertTrue(len(lines) >= 5)
+            for ln in lines:
+                self.assertTrue(ln.isascii(), f"Non-ASCII char found in banner (cols={cols}): {ln!r}")
+                self.assertLessEqual(len(ln), cols, f"Banner overflowed cols={cols}: {ln!r}")
+
+    def test_at_mentions_and_undo_and_todos(self):
+        from pocketcode.cli import expand_at_mentions
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "a.py").write_text("x = 1\n")
+            (ws / "sub").mkdir()
+            (ws / "sub" / "b.py").write_text("y = 2\n")
+
+            expanded, attached = expand_at_mentions(
+                "compare @a.py with @sub/ and email me@example.com", ws
+            )
+            self.assertEqual(attached, ["a.py", "sub/"])
+            self.assertIn('<file path="a.py">', expanded)
+            self.assertIn('<directory path="sub/">', expanded)
+            self.assertIn("me@example.com", expanded)
+
+            # Test manage_todos + undo on edit_file and newly created write_file
+            seq = iter(
+                [
+                    ModelResponse(
+                        tool_calls=[
+                            ToolCall(
+                                id="t1",
+                                name="manage_todos",
+                                arguments={"items": [{"text": "Edit a.py", "status": "in_progress"}]},
+                            ),
+                            ToolCall(
+                                id="t2",
+                                name="edit_file",
+                                arguments={"path": "a.py", "old_text": "x = 1", "new_text": "x = 99"},
+                            ),
+                            ToolCall(
+                                id="t3",
+                                name="write_file",
+                                arguments={"path": "new.txt", "content": "created\n"},
+                            ),
+                        ]
+                    ),
+                    ModelResponse(text="Done."),
+                ]
+            )
+            buf = io.StringIO()
+            agent = Agent(
+                config=Config(mode="yolo", stream=False),
+                ui=UI(color=False, stream=buf),
+                workspace=ws,
+                completion_fn=lambda *a, **kw: next(seq),
+            )
+            agent.run_turn("update files")
+            self.assertEqual((ws / "a.py").read_text(), "x = 99\n")
+            self.assertTrue((ws / "new.txt").exists())
+            self.assertEqual(len(agent.session.todos), 1)
+            self.assertIn("[*] Edit a.py", buf.getvalue())
+
+            # Undo newly created file
+            ok1, msg1 = agent.undo_last_edit()
+            self.assertTrue(ok1)
+            self.assertIn("Removed newly created new.txt", msg1)
+            self.assertFalse((ws / "new.txt").exists())
+
+            # Undo edit to existing file
+            ok2, msg2 = agent.undo_last_edit()
+            self.assertTrue(ok2)
+            self.assertIn("Restored a.py", msg2)
+            self.assertEqual((ws / "a.py").read_text(), "x = 1\n")
+
+            # Nothing left
+            ok3, _ = agent.undo_last_edit()
+            self.assertFalse(ok3)
+
+    def test_claude_code_slash_commands_and_shell_escape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            ws.mkdir()
+            (ws / "app.py").write_text("print('hi')\n")
+            cfg_dir = Path(tmp) / "cfg"
+            inputs = iter([
+                "!echo bang_shell_ok",
+                "/init",
+                "/memory Prefer type hints.",
+                "/memory",
+                "/todos",
+                "/permissions",
+                "/undo",
+                "/review",
+                "/exit",
+            ])
+            stdout_buf = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_CONFIG_HOME": str(cfg_dir),
+                    "ANTHROPIC_API_KEY": "",
+                    "OPENAI_API_KEY": "",
+                    "OPENROUTER_API_KEY": "",
+                    "GEMINI_API_KEY": "",
+                    "DEEPSEEK_API_KEY": "",
+                    "GROQ_API_KEY": "",
+                    "POCKETCODE_API_KEY": "",
+                },
+                clear=False,
+            ), mock.patch("builtins.input", side_effect=lambda *_: next(inputs)), mock.patch.object(
+                sys, "stdout", stdout_buf
+            ), mock.patch.object(sys, "stdin", io.StringIO("")):
+                rc = cli_main(["-d", str(ws), "--no-color"])
+
+            self.assertEqual(rc, 0)
+            out = stdout_buf.getvalue()
+            self.assertIn("bang_shell_ok", out)
+            self.assertIn("Created POCKETCODE.md", out)
+            self.assertIn("Prefer type hints.", (ws / "POCKETCODE.md").read_text())
+            self.assertIn("No tasks yet.", out)
+            self.assertIn("allowed : (none)", out)
+            self.assertIn("Nothing to undo", out)
+            self.assertIn("API key required for /review", out)
+
 
 if __name__ == "__main__":
     unittest.main()

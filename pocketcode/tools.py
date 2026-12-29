@@ -118,7 +118,35 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "required": ["command"],
         },
     },
+    {
+        "name": "manage_todos",
+        "description": "Update the task checklist shown to the user on multi-step jobs.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "description": "Full ordered list of tasks.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string", "description": "Short task description."},
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "done"],
+                                "description": "Current status of the task.",
+                            },
+                        },
+                        "required": ["text", "status"],
+                    },
+                },
+            },
+            "required": ["items"],
+        },
+    },
 ]
+
+META_TOOLS = frozenset({"manage_todos"})
 
 
 @dataclass
@@ -126,6 +154,48 @@ class ToolResult:
     content: str
     is_error: bool = False
     summary: str = ""
+
+
+@dataclass
+class EditCheckpoint:
+    path: Path
+    display_path: str
+    existed: bool
+    previous_content: Optional[str] = None
+
+
+def capture_checkpoint(tool_name: str, args: Dict[str, Any], workspace: Path) -> Optional[EditCheckpoint]:
+    """Snapshot file state before a write_file or edit_file call for /undo."""
+    if tool_name not in WRITE_TOOLS:
+        return None
+    raw_path = args.get("path")
+    if not raw_path:
+        return None
+    target = _resolve_path(str(raw_path), workspace)
+    rel = _display_path(target, workspace)
+    if target.exists() and target.is_file():
+        try:
+            return EditCheckpoint(
+                path=target,
+                display_path=rel,
+                existed=True,
+                previous_content=target.read_text(encoding="utf-8", errors="replace"),
+            )
+        except OSError:
+            return None
+    return EditCheckpoint(path=target, display_path=rel, existed=False, previous_content=None)
+
+
+def restore_checkpoint(cp: EditCheckpoint) -> str:
+    """Restore a file from an EditCheckpoint."""
+    if cp.existed:
+        cp.path.parent.mkdir(parents=True, exist_ok=True)
+        cp.path.write_text(cp.previous_content or "", encoding="utf-8")
+        return f"Restored {cp.display_path}"
+    if cp.path.exists():
+        cp.path.unlink()
+        return f"Removed newly created {cp.display_path}"
+    return f"{cp.display_path} was already removed"
 
 
 def _resolve_path(raw: str, workspace: Path) -> Path:

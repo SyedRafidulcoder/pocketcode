@@ -20,8 +20,8 @@ def _sanitize_name(name: str) -> str:
     return cleaned[:64] or "session"
 
 
-def find_project_instructions(workspace: Path) -> Optional[str]:
-    """Load POCKETCODE.md, CLAUDE.md, or AGENTS.md from workspace (or parent git root)."""
+def find_instruction_file(workspace: Path) -> Optional[Path]:
+    """Return the nearest POCKETCODE.md, CLAUDE.md, or AGENTS.md Path if present."""
     dirs_to_check: List[Path] = [workspace.resolve()]
     cur = workspace.resolve()
     for _ in range(4):
@@ -37,20 +37,99 @@ def find_project_instructions(workspace: Path) -> Optional[str]:
         for fname in INSTRUCTION_FILES:
             candidate = directory / fname
             if candidate.is_file():
-                try:
-                    text = candidate.read_text(encoding="utf-8", errors="replace").strip()
-                    if text:
-                        if len(text) > MAX_INSTRUCTION_CHARS:
-                            text = text[:MAX_INSTRUCTION_CHARS] + "\n... [truncated]"
-                        return f"# Project instructions ({candidate.name})\n{text}"
-                except OSError:
-                    continue
+                return candidate
     return None
+
+
+def find_project_instructions(workspace: Path) -> Optional[str]:
+    """Load POCKETCODE.md, CLAUDE.md, or AGENTS.md from workspace (or parent git root)."""
+    candidate = find_instruction_file(workspace)
+    if not candidate:
+        return None
+    try:
+        text = candidate.read_text(encoding="utf-8", errors="replace").strip()
+        if text:
+            if len(text) > MAX_INSTRUCTION_CHARS:
+                text = text[:MAX_INSTRUCTION_CHARS] + "\n... [truncated]"
+            return f"# Project instructions ({candidate.name})\n{text}"
+    except OSError:
+        return None
+    return None
+
+
+def generate_init_file(workspace: Path) -> Path:
+    """Create a tailored POCKETCODE.md template by inspecting the workspace."""
+    ws = workspace.resolve()
+    target = ws / "POCKETCODE.md"
+    top_items = []
+    try:
+        for p in sorted(ws.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+            if p.name.startswith(".") and p.name not in (".env.example", ".github"):
+                continue
+            if p.name in ("__pycache__", "node_modules", ".venv", "venv", "dist", "build"):
+                continue
+            top_items.append(p.name + ("/" if p.is_dir() else ""))
+    except OSError:
+        pass
+
+    stack_hints: List[str] = []
+    commands: List[str] = []
+    if (ws / "pyproject.toml").exists() or (ws / "requirements.txt").exists() or any(f.endswith(".py") for f in top_items):
+        stack_hints.append("Python")
+        commands.append("python3 -m unittest discover -v")
+    if (ws / "package.json").exists():
+        stack_hints.append("Node.js / JS/TS")
+        try:
+            pkg = json.loads((ws / "package.json").read_text(encoding="utf-8"))
+            scripts = pkg.get("scripts") or {}
+            for key in ("test", "lint", "build", "dev"):
+                if key in scripts:
+                    commands.append(f"npm run {key}  # {scripts[key]}")
+        except (OSError, json.JSONDecodeError):
+            pass
+    if (ws / "go.mod").exists():
+        stack_hints.append("Go")
+        commands.append("go test ./...")
+    if (ws / "Cargo.toml").exists():
+        stack_hints.append("Rust")
+        commands.append("cargo test")
+
+    lines = [
+        f"# {ws.name}",
+        "",
+        "Project instructions loaded automatically by PocketCode.",
+        "",
+        "## Stack",
+        f"- {', '.join(stack_hints) if stack_hints else 'Describe language / framework here'}",
+        "",
+        "## Structure",
+    ]
+    if top_items:
+        lines.extend(f"- `{item}`" for item in top_items[:16])
+    else:
+        lines.append("- (empty directory)")
+    lines.extend(["", "## Common Commands"])
+    if commands:
+        lines.extend(f"- `{cmd}`" for cmd in commands)
+    else:
+        lines.append("- Add build/test/lint commands here")
+    lines.extend(
+        [
+            "",
+            "## Conventions",
+            "- Keep changes minimal and verify with tests.",
+            "- Write concise mobile-friendly summaries.",
+            "",
+        ]
+    )
+    target.write_text("\n".join(lines), encoding="utf-8")
+    return target
 
 
 @dataclass
 class Session:
     messages: List[Dict[str, Any]] = field(default_factory=list)
+    todos: List[Dict[str, str]] = field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
     estimated_cost: float = 0.0
@@ -77,6 +156,7 @@ class Session:
 
     def clear(self) -> None:
         self.messages.clear()
+        self.todos.clear()
         self.input_tokens = 0
         self.output_tokens = 0
         self.estimated_cost = 0.0
@@ -104,6 +184,7 @@ class Session:
             "estimated_cost": self.estimated_cost,
             "cost_complete": self.cost_complete,
             "turns": self.turns,
+            "todos": self.todos,
             "messages": self.messages,
         }
         target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -115,7 +196,6 @@ class Session:
         slug = _sanitize_name(name)
         target = base / f"{slug}.json"
         if not target.exists():
-            # Allow passing literal filename ending in .json
             raw = base / name
             if raw.exists():
                 target = raw
@@ -124,6 +204,7 @@ class Session:
         data = json.loads(target.read_text(encoding="utf-8"))
         return cls(
             messages=list(data.get("messages") or []),
+            todos=list(data.get("todos") or []),
             input_tokens=int(data.get("input_tokens") or 0),
             output_tokens=int(data.get("output_tokens") or 0),
             estimated_cost=float(data.get("estimated_cost") or 0.0),
@@ -145,6 +226,7 @@ def list_sessions(directory: Optional[Path] = None) -> List[Dict[str, Any]]:
             items.append(
                 {
                     "name": data.get("name") or path.stem,
+                    "workspace": str(data.get("workspace") or ""),
                     "turns": int(data.get("turns") or 0),
                     "messages": len(data.get("messages") or []),
                     "updated_at": str(data.get("updated_at") or "")[:19].replace("T", " "),
@@ -153,3 +235,16 @@ def list_sessions(directory: Optional[Path] = None) -> List[Dict[str, Any]]:
         except (OSError, json.JSONDecodeError):
             continue
     return items
+
+
+def last_session_name(workspace: Optional[Path] = None, directory: Optional[Path] = None) -> Optional[str]:
+    """Return the most recent session name (preferring the current workspace)."""
+    items = list_sessions(directory=directory)
+    if not items:
+        return None
+    if workspace is not None:
+        ws_str = str(workspace.resolve())
+        for item in items:
+            if item.get("workspace") == ws_str:
+                return item["name"]
+    return items[0]["name"]

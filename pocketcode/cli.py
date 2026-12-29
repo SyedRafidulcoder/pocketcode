@@ -6,6 +6,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -23,7 +24,13 @@ from .config import (
     load_config,
 )
 from .providers import ProviderError
-from .session import Session, list_sessions
+from .session import (
+    Session,
+    find_instruction_file,
+    generate_init_file,
+    last_session_name,
+    list_sessions,
+)
 from .tools import execute_tool
 from .ui import UI
 
@@ -33,15 +40,27 @@ except ImportError:  # pragma: no cover
     readline = None  # type: ignore
 
 
+_SLASH_COMMANDS = (
+    "/help", "/setup", "/key", "/model", "/provider", "/mode",
+    "/init", "/memory", "/todos", "/undo", "/review", "/permissions",
+    "/ls", "/read", "/grep", "/run", "/add", "/diff",
+    "/status", "/cost", "/compact", "/save", "/load", "/sessions",
+    "/copy", "/paste", "/notify", "/banner", "/clear", "/exit",
+)
+
+
+_AT_MENTION_RE = re.compile(r"(?<!\S)@([A-Za-z0-9._/\\-]+)")
+
+
 def _mask_key(key: Optional[str]) -> str:
     if not key:
         return "(not set)"
     if len(key) <= 10:
         return "*" * len(key)
-    return f"{key[:4]}…{key[-4:]}"
+    return f"{key[:4]}...{key[-4:]}"
 
 
-def _setup_readline() -> None:
+def _setup_readline(workspace: Optional[Path] = None) -> None:
     if readline is None:
         return
     hpath = history_path()
@@ -51,6 +70,43 @@ def _setup_readline() -> None:
             readline.read_history_file(str(hpath))
         readline.set_history_length(300)
     except OSError:
+        pass
+
+    ws = workspace.resolve() if workspace else Path.cwd().resolve()
+
+    def completer(text: str, state: int) -> Optional[str]:
+        matches: List[str] = []
+        if text.startswith("/"):
+            matches = [c + " " for c in _SLASH_COMMANDS if c.startswith(text)]
+        elif text.startswith("@"):
+            partial = text[1:]
+            base = ws / partial
+            if partial.endswith("/") and base.is_dir():
+                parent, prefix = base, ""
+                rel_prefix = partial
+            else:
+                parent = base.parent if partial else ws
+                prefix = base.name if partial else ""
+                rel_prefix = str(Path(partial).parent) + "/" if "/" in partial else ""
+            if parent.is_dir():
+                try:
+                    for child in sorted(parent.iterdir(), key=lambda p: p.name.lower()):
+                        if child.name.startswith(".") and not prefix.startswith("."):
+                            continue
+                        if child.name in ("__pycache__", "node_modules", ".git"):
+                            continue
+                        if child.name.startswith(prefix):
+                            suffix = "/" if child.is_dir() else ""
+                            matches.append(f"@{rel_prefix}{child.name}{suffix}")
+                except OSError:
+                    pass
+        return matches[state] if state < len(matches) else None
+
+    try:
+        readline.set_completer_delims(" \t\n")
+        readline.set_completer(completer)
+        readline.parse_and_bind("tab: complete")
+    except (AttributeError, OSError):
         pass
 
 
@@ -65,10 +121,45 @@ def _save_readline() -> None:
         pass
 
 
+def expand_at_mentions(text: str, workspace: Path) -> Tuple[str, List[str]]:
+    """Expand inline @file or @dir/ tokens into context blocks appended to prompt."""
+    seen: set[str] = set()
+    blocks: List[str] = []
+    attached: List[str] = []
+    ws = workspace.resolve()
+
+    for match in _AT_MENTION_RE.finditer(text):
+        rel = match.group(1).rstrip(".,;:!?)")
+        if not rel or rel in seen:
+            continue
+        candidate = (ws / rel).resolve()
+        if not candidate.exists():
+            continue
+        seen.add(rel)
+        if candidate.is_file():
+            try:
+                content = candidate.read_text(encoding="utf-8", errors="replace")
+                if len(content) > 12000:
+                    content = content[:12000] + "\n... [truncated]"
+                blocks.append(f'<file path="{rel}">\n{content}\n</file>')
+                attached.append(rel)
+            except OSError:
+                continue
+        elif candidate.is_dir():
+            res = execute_tool("list_files", {"path": rel, "depth": 2, "limit": 80}, ws)
+            if not res.is_error:
+                blocks.append(f'<directory path="{rel}">\n{res.content}\n</directory>')
+                attached.append(rel.rstrip("/") + "/")
+
+    if not blocks:
+        return text, []
+    return "\n\n".join(blocks) + "\n\n" + text, attached
+
+
 def _prompt_str(ui: UI) -> str:
     if ui.color:
         # Wrap ANSI sequences with \001/\002 so readline calculates cursor width accurately on mobile.
-        return "\001\033[1;36m\002❯\001\033[0m\002 "
+        return "\001\033[1;36m\002>\001\033[0m\002 "
     return "> "
 
 
@@ -103,6 +194,14 @@ def _missing_key_message(config: Config, feature: str = "AI chat") -> str:
 def _help_text(ui: UI) -> str:
     cmds = [
         ("/help", "Show this help"),
+        ("!cmd", "Run shell command directly"),
+        ("@file", "Inline file or @dir/ in prompt"),
+        ("/init", "Generate POCKETCODE.md for repo"),
+        ("/memory [note]", "View or append project rules"),
+        ("/review", "AI code review of git diff"),
+        ("/undo", "Undo last AI file edit"),
+        ("/todos", "Show current task checklist"),
+        ("/permissions", "View or clear allowed tools"),
         ("/setup", "Open provider & API key setup"),
         ("/key [id]", "Set or update API key"),
         ("/model [name]", "Show or switch model"),
@@ -127,7 +226,7 @@ def _help_text(ui: UI) -> str:
         ("/clear", "Clear conversation history"),
         ("/exit", "Quit PocketCode"),
     ]
-    lines = [ui.bold("Commands")]
+    lines = [ui.bold("Commands (Tab completes /cmds & @files)")]
     for cmd, desc in cmds:
         lines.append(f"  {ui.cyan(cmd.ljust(16))} {ui.dim(desc)}")
     return "\n".join(lines)
@@ -389,6 +488,85 @@ def _handle_slash(
     if cmd == "/banner":
         ui.banner(version=__version__, termux=is_termux())
         return True, None
+    if cmd == "/init":
+        target = agent.workspace / "POCKETCODE.md"
+        if target.exists() and arg.lower() != "force":
+            ui.warn("POCKETCODE.md already exists. Run `/init force` to overwrite or `/memory` to view/edit.")
+            return True, None
+        created = generate_init_file(agent.workspace)
+        ui.success(f"Created {created.name}. Edit it or append rules with `/memory <note>`.")
+        return True, None
+    if cmd == "/memory":
+        inst = find_instruction_file(agent.workspace)
+        if not arg:
+            if not inst:
+                ui.info("No POCKETCODE.md / CLAUDE.md / AGENTS.md yet. Run `/init` or `/memory <note>`.")
+            else:
+                ui.write_line(ui.bold(f"{inst.name}:"))
+                try:
+                    ui.write_line(inst.read_text(encoding="utf-8", errors="replace").rstrip())
+                except OSError as e:
+                    ui.error(str(e))
+            return True, None
+        target = inst or (agent.workspace / "POCKETCODE.md")
+        try:
+            existing = target.read_text(encoding="utf-8", errors="replace") if target.exists() else "# Project Memory\n"
+            sep = "" if existing.endswith("\n") else "\n"
+            target.write_text(f"{existing}{sep}- {arg}\n", encoding="utf-8")
+            ui.success(f"Saved note to {target.name}.")
+        except OSError as e:
+            ui.error(str(e))
+        return True, None
+    if cmd == "/todos":
+        ui.show_todos(agent.session.todos)
+        return True, None
+    if cmd == "/undo":
+        ok, msg = agent.undo_last_edit()
+        if ok:
+            ui.success(msg)
+        else:
+            ui.warn(msg)
+        return True, None
+    if cmd == "/permissions":
+        if arg.lower() == "clear":
+            agent.always_allowed.clear()
+            ui.success("Cleared session auto-approvals.")
+        else:
+            ui.write_line(f"mode    : {agent.config.mode}")
+            allowed = ", ".join(sorted(agent.always_allowed)) if agent.always_allowed else "(none)"
+            ui.write_line(f"allowed : {allowed}")
+            ui.write_line(ui.dim("Use `/permissions clear` to reset session approvals."))
+        return True, None
+    if cmd == "/review":
+        if not _has_ai_key(agent.config):
+            ui.warn(_missing_key_message(agent.config, "/review"))
+            return True, None
+        try:
+            diff_proc = subprocess.run(
+                ["git", "diff", "HEAD"],
+                cwd=agent.workspace,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            diff_text = diff_proc.stdout.strip()
+            if diff_proc.returncode != 0:
+                ui.warn("Not a git repository (or no commits yet).")
+                return True, None
+            if not diff_text:
+                ui.info("No uncommitted changes to review.")
+                return True, None
+            if len(diff_text) > 14000:
+                diff_text = diff_text[:14000] + "\n... [diff truncated]"
+            prompt = (
+                "Review this git diff for bugs, edge cases, security issues, and regressions. "
+                "Keep findings concise and prioritized.\n\n"
+                f"```diff\n{diff_text}\n```"
+            )
+            return True, prompt
+        except (OSError, subprocess.SubprocessError) as e:
+            ui.error(f"git error: {e}")
+            return True, None
     if cmd == "/setup":
         run_setup_wizard(agent.config, ui)
         return True, None
@@ -545,6 +723,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-url", help="Override API base URL")
     parser.add_argument("--mode", choices=["ask", "auto", "yolo", "plan"], help="Permission mode")
     parser.add_argument("-y", "--yes", action="store_true", help="Auto-approve all tools (same as --mode yolo)")
+    parser.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="Continue the most recent session")
     parser.add_argument("-r", "--resume", metavar="SESSION", help="Resume a saved session")
     parser.add_argument("-d", "--dir", metavar="PATH", help="Workspace directory (default: cwd)")
     parser.add_argument("--max-steps", type=int, help="Max agent tool-use steps per turn")
@@ -633,12 +812,22 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Load or create session
     session = Session(workspace=str(workspace))
+    resumed = False
     if args.resume:
         try:
             session = Session.load(args.resume)
+            resumed = True
         except FileNotFoundError as e:
             ui.error(str(e))
             return 1
+    elif args.continue_last:
+        latest = last_session_name(workspace=workspace)
+        if latest:
+            try:
+                session = Session.load(latest)
+                resumed = True
+            except FileNotFoundError:
+                pass
 
     # One-shot mode
     if one_shot_prompt:
@@ -661,6 +850,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 ui.error(err_msg)
             return 1
+
+        one_shot_prompt, _attached = expand_at_mentions(one_shot_prompt, workspace)
 
         if args.json:
             config.stream = False
@@ -705,7 +896,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 130 if res.interrupted else 0
 
     # Interactive REPL mode (works without an API key; AI prompts ask for one when used)
-    _setup_readline()
+    _setup_readline(workspace)
     agent = Agent(config=config, ui=ui, workspace=workspace, session=session, non_interactive=False)
 
     ui.header(
@@ -717,8 +908,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         termux=is_termux(),
         has_key=_has_ai_key(config),
     )
-    if args.resume:
+    if resumed:
         ui.info(f"Resumed session '{session.name}' ({len(session.messages)} msgs)")
+        if session.todos:
+            ui.show_todos(session.todos)
+    elif args.continue_last:
+        ui.write_line(ui.dim("No previous session found; starting fresh."))
 
     pending_attachments: List[str] = []
     prompt_str = _prompt_str(ui)
@@ -738,6 +933,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not user_line:
                 continue
 
+            # Direct shell escape (!command), works offline without an API key
+            if user_line.startswith("!"):
+                shell_cmd = user_line[1:].strip()
+                if shell_cmd:
+                    sh_res = execute_tool("run_command", {"command": shell_cmd}, agent.workspace)
+                    if sh_res.is_error:
+                        ui.error(sh_res.content)
+                    else:
+                        ui.write_line(sh_res.content)
+                    ui.write_line()
+                continue
+
             if user_line.startswith("/"):
                 _handled, follow_up = _handle_slash(user_line, agent, ui, pending_attachments)
                 if follow_up == "__EXIT__":
@@ -751,6 +958,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ui.write_line()
                 continue
 
+            user_line, inline_files = expand_at_mentions(user_line, agent.workspace)
+            if inline_files:
+                ui.write_line(ui.dim(f"  [attached: {', '.join(inline_files)}]"))
+
             if pending_attachments:
                 user_line = "\n\n".join(pending_attachments) + "\n\n" + user_line
                 pending_attachments.clear()
@@ -763,8 +974,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if tok > 0:
                     ui.write_line(
                         ui.dim(
-                            f"  [{res.turn_input_tokens:,}↑ {res.turn_output_tokens:,}↓ · "
-                            f"session {_format_cost(agent.session)}]"
+                            f"  [{res.turn_input_tokens:,} in / {res.turn_output_tokens:,} out"
+                            f" | session {_format_cost(agent.session)}]"
                         )
                     )
             ui.write_line()
@@ -772,5 +983,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         _save_readline()
 
     if agent.session.messages:
-        ui.write_line(ui.dim(f"Bye! ({agent.session.turns} turns, {_format_cost(agent.session)})"))
+        saved = agent.session.save()
+        ui.write_line(
+            ui.dim(
+                f"Bye! ({agent.session.turns} turns, {_format_cost(agent.session)} | "
+                f"saved '{agent.session.name}' -> resume with pc -c)"
+            )
+        )
+        _ = saved
     return 0

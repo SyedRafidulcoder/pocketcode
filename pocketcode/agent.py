@@ -12,11 +12,15 @@ from .providers import ModelResponse, ProviderError, complete
 from .session import Session, find_project_instructions
 from .tools import (
     EXEC_TOOLS,
+    META_TOOLS,
     READ_ONLY_TOOLS,
     TOOL_SCHEMAS,
     WRITE_TOOLS,
+    EditCheckpoint,
+    capture_checkpoint,
     execute_tool,
     preview_tool_call,
+    restore_checkpoint,
     summarize_tool_call,
 )
 from .ui import UI
@@ -39,6 +43,7 @@ def build_system_prompt(workspace: Path, mode: str) -> str:
         "Guidelines:",
         "- Keep responses concise and well-structured for a narrow phone screen.",
         "- Read files before editing them. Prefer edit_file for targeted changes.",
+        "- For multi-step tasks (3+ steps), use manage_todos to show live progress.",
         "- Never invent file contents or command results; use tools to verify.",
         "- After making edits, run relevant tests or checks if helpful.",
         "- Avoid overly wide tables or verbose boilerplate.",
@@ -78,15 +83,26 @@ class Agent:
             self.session.workspace = str(self.workspace)
         self.non_interactive = non_interactive
         self.always_allowed: Set[str] = set()
+        self.undo_stack: List[EditCheckpoint] = []
         self._complete = completion_fn or complete
+
+    def undo_last_edit(self) -> tuple[bool, str]:
+        if not self.undo_stack:
+            return False, "Nothing to undo in this session."
+        cp = self.undo_stack.pop()
+        try:
+            return True, restore_checkpoint(cp)
+        except OSError as e:
+            return False, f"Failed to undo {cp.display_path}: {e}"
 
     def _active_tools(self) -> List[Dict]:
         if self.config.mode == "plan":
-            return [t for t in TOOL_SCHEMAS if t["name"] in READ_ONLY_TOOLS]
+            allowed = READ_ONLY_TOOLS | META_TOOLS
+            return [t for t in TOOL_SCHEMAS if t["name"] in allowed]
         return TOOL_SCHEMAS
 
     def _needs_confirmation(self, tool_name: str) -> bool:
-        if tool_name in READ_ONLY_TOOLS:
+        if tool_name in READ_ONLY_TOOLS or tool_name in META_TOOLS:
             return False
         if tool_name in self.always_allowed:
             return False
@@ -162,13 +178,36 @@ class Agent:
 
             # Execute requested tools in order.
             for tc in response.tool_calls:
+                if tc.name == "manage_todos":
+                    raw_items = tc.arguments.get("items") if isinstance(tc.arguments, dict) else []
+                    clean_items = []
+                    if isinstance(raw_items, list):
+                        for item in raw_items[:20]:
+                            if isinstance(item, dict) and item.get("text"):
+                                st = str(item.get("status", "pending")).lower()
+                                if st not in ("pending", "in_progress", "done"):
+                                    st = "pending"
+                                clean_items.append({"text": str(item["text"]), "status": st})
+                    self.session.todos = clean_items
+                    self.ui.show_todos(clean_items)
+                    self.session.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": f"Updated todo list ({len(clean_items)} items).",
+                            "is_error": False,
+                        }
+                    )
+                    continue
+
                 summary = summarize_tool_call(tc.name, tc.arguments)
                 is_write = tc.name in WRITE_TOOLS
                 is_exec = tc.name in EXEC_TOOLS
                 self.ui.tool_start(summary, is_write=is_write, is_exec=is_exec)
 
                 # Block mutating tools in plan mode even if model hallucinates one.
-                if self.config.mode == "plan" and tc.name not in READ_ONLY_TOOLS:
+                if self.config.mode == "plan" and tc.name not in (READ_ONLY_TOOLS | META_TOOLS):
                     self.ui.tool_done("blocked (plan mode)", is_error=True)
                     self.session.messages.append(
                         {
@@ -217,7 +256,12 @@ class Agent:
                         )
                         continue
 
+                cp = capture_checkpoint(tc.name, tc.arguments, self.workspace)
                 tool_res = execute_tool(tc.name, tc.arguments, self.workspace)
+                if cp is not None and not tool_res.is_error:
+                    self.undo_stack.append(cp)
+                    if len(self.undo_stack) > 30:
+                        self.undo_stack.pop(0)
                 self.ui.tool_done(tool_res.summary, is_error=tool_res.is_error)
                 self.session.messages.append(
                     {
