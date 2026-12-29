@@ -21,6 +21,7 @@ class ProviderPreset:
     env_var: str
     requires_key: bool = True
     extra_headers: Tuple[Tuple[str, str], ...] = ()
+    free_models: Tuple[str, ...] = ()
 
 
 PROVIDERS: Dict[str, ProviderPreset] = {
@@ -29,11 +30,11 @@ PROVIDERS: Dict[str, ProviderPreset] = {
         label="Anthropic (Claude)",
         protocol="anthropic",
         base_url="https://api.anthropic.com",
-        default_model="claude-sonnet-4-5",
+        default_model="claude-sonnet-5-6",
         suggested_models=(
-            "claude-sonnet-4-5",
-            "claude-opus-4-5",
-            "claude-haiku-4-5",
+            "claude-sonnet-5-6",
+            "claude-opus-5-6",
+            "claude-haiku-5-5",
         ),
         env_var="ANTHROPIC_API_KEY",
     ),
@@ -42,17 +43,29 @@ PROVIDERS: Dict[str, ProviderPreset] = {
         label="OpenRouter (multi-model)",
         protocol="openai",
         base_url="https://openrouter.ai/api/v1",
-        default_model="anthropic/claude-sonnet-4.5",
+        default_model="z-ai/glm-5.3:free",
         suggested_models=(
-            "anthropic/claude-sonnet-4.5",
-            "openai/gpt-4.1",
-            "google/gemini-2.5-pro",
-            "deepseek/deepseek-chat",
+            "z-ai/glm-5.3:free",
+            "recursive/flint-v1.1:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "nvidia/nemotron-3.5-super-vl:free",
+            "nvidia/nemotron-3.5-lightning:free",
+            "google/gemma-4-26b-a4b-it:free",
+            "openrouter/free",
         ),
         env_var="OPENROUTER_API_KEY",
         extra_headers=(
             ("HTTP-Referer", "https://github.com/pocketcode"),
             ("X-Title", "PocketCode"),
+        ),
+        free_models=(
+            "z-ai/glm-5.3:free",
+            "recursive/flint-v1.1:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "nvidia/nemotron-3.5-super-vl:free",
+            "nvidia/nemotron-3.5-lightning:free",
+            "google/gemma-4-26b-a4b-it:free",
+            "openrouter/free",
         ),
     ),
     "openai": ProviderPreset(
@@ -60,11 +73,11 @@ PROVIDERS: Dict[str, ProviderPreset] = {
         label="OpenAI",
         protocol="openai",
         base_url="https://api.openai.com/v1",
-        default_model="gpt-4.1",
+        default_model="gpt-6.2-sol",
         suggested_models=(
-            "gpt-4.1",
-            "gpt-4.1-mini",
-            "o4-mini",
+            "gpt-6.2-sol",
+            "gpt-6-luna",
+            "gpt-6.3-astra",
         ),
         env_var="OPENAI_API_KEY",
     ),
@@ -73,22 +86,28 @@ PROVIDERS: Dict[str, ProviderPreset] = {
         label="Google Gemini",
         protocol="openai",
         base_url="https://generativelanguage.googleapis.com/v1beta/openai",
-        default_model="gemini-2.5-flash",
+        default_model="gemini-4-hydrogen",
         suggested_models=(
-            "gemini-2.5-flash",
-            "gemini-2.5-pro",
+            "gemini-4-hydrogen",
+            "gemini-helium",
+            "gemini-3.5-flash-lite",
         ),
         env_var="GEMINI_API_KEY",
+        free_models=(
+            "gemini-4-hydrogen",
+            "gemini-helium",
+            "gemini-3.5-flash-lite",
+        ),
     ),
     "deepseek": ProviderPreset(
         name="deepseek",
         label="DeepSeek",
         protocol="openai",
         base_url="https://api.deepseek.com/v1",
-        default_model="deepseek-chat",
+        default_model="deepseek-flash",
         suggested_models=(
-            "deepseek-chat",
-            "deepseek-reasoner",
+            "deepseek-flash",
+            "deepseek-v4-pro",
         ),
         env_var="DEEPSEEK_API_KEY",
     ),
@@ -97,25 +116,39 @@ PROVIDERS: Dict[str, ProviderPreset] = {
         label="Groq (fast inference)",
         protocol="openai",
         base_url="https://api.groq.com/openai/v1",
-        default_model="llama-3.3-70b-versatile",
+        default_model="openai/gpt-oss-120b",
         suggested_models=(
-            "llama-3.3-70b-versatile",
-            "qwen/qwen3-32b",
+            "openai/gpt-oss-120b",
+            "qwen/qwen3.8-27b",
+            "openai/gpt-oss-20b",
         ),
         env_var="GROQ_API_KEY",
+        free_models=(
+            "openai/gpt-oss-120b",
+            "qwen/qwen3.8-27b",
+            "openai/gpt-oss-20b",
+        ),
     ),
     "ollama": ProviderPreset(
         name="ollama",
         label="Ollama / Local",
         protocol="openai",
         base_url="http://127.0.0.1:11434/v1",
-        default_model="qwen2.5-coder:7b",
+        default_model="qwen3.5:9b",
         suggested_models=(
-            "qwen2.5-coder:7b",
-            "llama3.1:8b",
+            "qwen3.5:9b",
+            "gemma4:e4b",
+            "qwen3-coder:30b",
+            "qwen4:35b-a3b",
         ),
         env_var="OLLAMA_API_KEY",
         requires_key=False,
+        free_models=(
+            "qwen3.5:9b",
+            "gemma4:e4b",
+            "qwen3-coder:30b",
+            "qwen4:35b-a3b",
+        ),
     ),
     "custom": ProviderPreset(
         name="custom",
@@ -131,6 +164,9 @@ PROVIDERS: Dict[str, ProviderPreset] = {
 
 # Approximate pricing in USD per 1M tokens (input, output). Users can override in config.
 DEFAULT_PRICING: Dict[str, Tuple[float, float]] = {
+    "claude-sonnet-5-6": (2.00, 10.00),
+    "claude-opus-5-6": (4.00, 20.00),
+    "claude-haiku-5-5": (0.10, 0.50),
     "claude-sonnet-4-5": (3.00, 15.00),
     "claude-sonnet-4": (3.00, 15.00),
     "claude-opus-4-5": (5.00, 25.00),
@@ -138,15 +174,26 @@ DEFAULT_PRICING: Dict[str, Tuple[float, float]] = {
     "claude-haiku-4-5": (1.00, 5.00),
     "claude-3-5-sonnet": (3.00, 15.00),
     "claude-3-5-haiku": (0.80, 4.00),
+    "gpt-6.3-astra": (8.00, 40.00),
+    "gpt-6.2-sol": (2.00, 10.00),
+    "gpt-6-luna": (0.10, 0.50),
     "gpt-4.1": (2.00, 8.00),
     "gpt-4.1-mini": (0.40, 1.60),
     "gpt-4o": (2.50, 10.00),
     "gpt-4o-mini": (0.15, 0.60),
     "o4-mini": (1.10, 4.40),
+    "gemini-4-hydrogen": (1.50, 7.50),
+    "gemini-helium": (1.50, 7.50),
+    "gemini-3.5-flash-lite": (0.30, 2.50),
     "gemini-2.5-pro": (1.25, 10.00),
     "gemini-2.5-flash": (0.30, 2.50),
+    "deepseek-flash": (0.30, 1.20),
+    "deepseek-v4-pro": (1.32, 3.96),
     "deepseek-chat": (0.27, 1.10),
     "deepseek-reasoner": (0.55, 2.19),
+    "gpt-oss-120b": (0.33, 0.71),
+    "gpt-oss-20b": (0.17, 0.36),
+    "qwen3.8-27b": (0.80, 4.00),
     "llama-3.3-70b-versatile": (0.59, 0.79),
 }
 
@@ -182,7 +229,7 @@ def history_path() -> Path:
 @dataclass
 class Config:
     provider: str = "anthropic"
-    model: str = "claude-sonnet-4-5"
+    model: str = "claude-sonnet-5-6"
     api_keys: Dict[str, str] = field(default_factory=dict)
     base_urls: Dict[str, str] = field(default_factory=dict)
     mode: str = "ask"  # "ask", "auto", "yolo", "plan"
@@ -242,6 +289,8 @@ class Config:
             return (input_tokens * inp + output_tokens * out) / 1_000_000.0
         # Substring / prefix match against defaults (strips provider prefixes like anthropic/)
         bare = model.split("/")[-1].lower()
+        if model.lower() == "openrouter/free" or bare.endswith(":free"):
+            return 0.0
         for key, (inp, out) in DEFAULT_PRICING.items():
             if bare == key or bare.startswith(key):
                 return (input_tokens * inp + output_tokens * out) / 1_000_000.0

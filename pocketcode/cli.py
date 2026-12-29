@@ -243,8 +243,9 @@ def run_setup_wizard(config: Config, ui: UI) -> bool:
     for idx, name in enumerate(names, 1):
         preset = PROVIDERS[name]
         marker = " *" if name == config.provider else ""
+        free_tag = " [free]" if preset.free_models else ""
         key_state = " [key set]" if config.resolve_api_key(name) else ""
-        ui.write_line(f"  {ui.cyan(str(idx))}. {preset.label}{ui.green(marker)}{ui.dim(key_state)}")
+        ui.write_line(f"  {ui.cyan(str(idx))}. {preset.label}{ui.green(free_tag)}{ui.green(marker)}{ui.dim(key_state)}")
 
     ui.write_line()
     try:
@@ -298,7 +299,8 @@ def run_setup_wizard(config: Config, ui: UI) -> bool:
     if preset.suggested_models:
         ui.write_line(ui.dim("Suggested models:"))
         for i, m in enumerate(preset.suggested_models, 1):
-            ui.write_line(f"  {ui.cyan(str(i))}. {m}")
+            badge = f" {ui.green('[free]')}" if m in preset.free_models else ""
+            ui.write_line(f"  {ui.cyan(str(i))}. {m}{badge}")
     default_model = preset.default_model
     try:
         m_in = input(f"Model name or # [{default_model}]: ").strip()
@@ -430,7 +432,11 @@ def _handle_slash(
             preset = agent.config.preset()
             ui.info(f"Current model: {agent.config.model}")
             if preset.suggested_models:
-                ui.write_line(ui.dim("  Suggested: " + ", ".join(preset.suggested_models)))
+                labels = [
+                    f"{m} (free)" if m in preset.free_models else m
+                    for m in preset.suggested_models
+                ]
+                ui.write_line(ui.dim("  Suggested: " + ", ".join(labels)))
         else:
             agent.config.model = arg
             agent.config.save()

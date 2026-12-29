@@ -66,6 +66,52 @@ class TestConfig(unittest.TestCase):
         self.assertAlmostEqual(cost, 4.5, places=4)
         self.assertIsNone(cfg.estimate_cost("unknown-custom-model", 100, 100))
 
+    def test_free_tier_presets_and_pricing(self):
+        from pocketcode.config import PROVIDERS
+
+        outdated = {
+            "claude-sonnet-4-5",
+            "claude-opus-4-5",
+            "claude-haiku-4-5",
+            "anthropic/claude-sonnet-4.5",
+            "openai/gpt-4.1",
+            "google/gemini-2.5-pro",
+            "deepseek/deepseek-chat",
+            "gpt-4.1",
+            "gpt-4.1-mini",
+            "o4-mini",
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "llama-3.3-70b-versatile",
+            "qwen/qwen3-32b",
+            "qwen2.5-coder:7b",
+            "llama3.1:8b",
+        }
+        for name, preset in PROVIDERS.items():
+            self.assertNotIn(preset.default_model, outdated, f"Outdated default on {name}")
+            for m in preset.suggested_models:
+                self.assertNotIn(m, outdated, f"Outdated suggested model {m} on {name}")
+            for fm in preset.free_models:
+                self.assertIn(fm, preset.suggested_models, f"Free model {fm} missing from suggested on {name}")
+
+        for free_provider in ("openrouter", "gemini", "groq", "ollama"):
+            preset = PROVIDERS[free_provider]
+            self.assertTrue(preset.free_models, f"{free_provider} should advertise free models")
+            self.assertIn(preset.default_model, preset.free_models)
+
+        self.assertIn("openrouter/free", PROVIDERS["openrouter"].suggested_models)
+        self.assertTrue(all(m == "openrouter/free" or m.endswith(":free") for m in PROVIDERS["openrouter"].free_models))
+
+        cfg = Config()
+        self.assertEqual(cfg.estimate_cost("z-ai/glm-5.3:free", 10_000, 2_000), 0.0)
+        self.assertEqual(cfg.estimate_cost("openrouter/free", 10_000, 2_000), 0.0)
+        self.assertAlmostEqual(cfg.estimate_cost("claude-sonnet-5-6", 1_000_000, 100_000), 3.0, places=4)
+        self.assertAlmostEqual(cfg.estimate_cost("gemini-4-hydrogen", 1_000_000, 100_000), 2.25, places=4)
+        self.assertAlmostEqual(cfg.estimate_cost("openai/gpt-oss-120b", 1_000_000, 1_000_000), 1.04, places=4)
+        self.assertAlmostEqual(cfg.estimate_cost("deepseek-flash", 1_000_000, 1_000_000), 1.50, places=4)
+
 
 class TestTools(unittest.TestCase):
     def setUp(self):
@@ -583,6 +629,38 @@ class TestStreamingProvidersAndAgent(unittest.TestCase):
             self.assertIn("allowed : (none)", out)
             self.assertIn("Nothing to undo", out)
             self.assertIn("API key required for /review", out)
+
+    def test_setup_wizard_and_model_show_free_tier_models(self):
+        from pocketcode.cli import _handle_slash, run_setup_wizard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config()
+            buf = io.StringIO()
+            ui = UI(color=False, stream=buf)
+            inputs = iter(["openrouter", "2"])
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}, clear=False), mock.patch(
+                "builtins.input", side_effect=lambda *_: next(inputs)
+            ), mock.patch("getpass.getpass", return_value="sk-or-test"), mock.patch(
+                "pocketcode.cli.is_termux", return_value=False
+            ):
+                ok = run_setup_wizard(cfg, ui)
+
+            self.assertTrue(ok)
+            out = buf.getvalue()
+            self.assertIn("OpenRouter (multi-model) [free]", out)
+            self.assertIn("Google Gemini [free]", out)
+            self.assertIn("Groq (fast inference) [free]", out)
+            self.assertIn("z-ai/glm-5.3:free [free]", out)
+            self.assertIn("recursive/flint-v1.1:free [free]", out)
+            self.assertIn("openrouter/free [free]", out)
+            self.assertEqual(cfg.provider, "openrouter")
+            self.assertEqual(cfg.model, "recursive/flint-v1.1:free")
+
+            buf2 = io.StringIO()
+            ui2 = UI(color=False, stream=buf2)
+            agent = Agent(config=cfg, ui=ui2, workspace=Path(tmp))
+            _handle_slash("/model", agent, ui2, [])
+            self.assertIn("z-ai/glm-5.3:free (free)", buf2.getvalue())
 
 
 if __name__ == "__main__":
