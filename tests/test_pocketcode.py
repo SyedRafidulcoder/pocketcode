@@ -663,5 +663,137 @@ class TestStreamingProvidersAndAgent(unittest.TestCase):
             self.assertIn("z-ai/glm-5.3:free (free)", buf2.getvalue())
 
 
+class TestWrappers(unittest.TestCase):
+    def test_split_wrapper_argv(self):
+        from pocketcode.wrappers import split_wrapper_argv
+
+        self.assertEqual(
+            split_wrapper_argv(["-y", "-m", "claude-opus-5-6", "claude", "--help"]),
+            (["-y", "-m", "claude-opus-5-6"], "claude", ["--help"]),
+        )
+        self.assertEqual(
+            split_wrapper_argv(["-d", "/tmp", "codex", "exec", "--json", "audit"]),
+            (["-d", "/tmp"], "codex", ["exec", "--json", "audit"]),
+        )
+        self.assertEqual(
+            split_wrapper_argv(["--dir=/tmp", "opencode", "explain", "app.py"]),
+            (["--dir=/tmp"], "opencode", ["explain", "app.py"]),
+        )
+        # Value of -p should not be mistaken for a wrapper name
+        self.assertEqual(split_wrapper_argv(["-p", "anthropic", "hello"]), (["-p", "anthropic", "hello"], None, []))
+        self.assertEqual(split_wrapper_argv(["--", "claude"]), (["--", "claude"], None, []))
+
+    def test_build_wrapper_command_all_clients(self):
+        from pocketcode.wrappers import build_wrapper_command
+
+        # Claude Code
+        self.assertEqual(build_wrapper_command("claude"), ["claude"])
+        self.assertEqual(
+            build_wrapper_command(
+                "claude",
+                extra_args=["fix", "tests"],
+                model="claude-sonnet-5-6",
+                mode="yolo",
+                continue_last=True,
+                json_output=True,
+            ),
+            [
+                "claude", "-p", "fix tests", "--model", "claude-sonnet-5-6",
+                "--dangerously-skip-permissions", "--continue", "--output-format", "json",
+            ],
+        )
+        self.assertEqual(
+            build_wrapper_command("claude", extra_args=["--model", "custom-m", "-p", "hi"], model="ignored"),
+            ["claude", "--model", "custom-m", "-p", "hi"],
+        )
+
+        # Codex CLI (no removed --full-auto flag)
+        self.assertEqual(
+            build_wrapper_command("codex", mode="auto", continue_last=True),
+            ["codex", "resume", "--last", "-s", "workspace-write"],
+        )
+        codex_exec = build_wrapper_command(
+            "codex", extra_args=["review diff"], model="gpt-6.2-sol", mode="plan", json_output=True
+        )
+        self.assertEqual(
+            codex_exec,
+            ["codex", "exec", "-m", "gpt-6.2-sol", "-s", "read-only", "--json", "review diff"],
+        )
+        self.assertNotIn("--full-auto", codex_exec)
+        self.assertEqual(
+            build_wrapper_command("codex", extra_args=["exec", "--json", "audit"], mode="yolo"),
+            ["codex", "--dangerously-bypass-approvals-and-sandbox", "exec", "--json", "audit"],
+        )
+
+        # OpenCode CLI
+        self.assertEqual(
+            build_wrapper_command("opencode", model="openrouter/z-ai/glm-5.3:free", continue_last=True),
+            ["opencode", "-m", "openrouter/z-ai/glm-5.3:free", "--continue"],
+        )
+        self.assertEqual(
+            build_wrapper_command(
+                "opencode",
+                extra_args=["explain", "app.py"],
+                model="openrouter/z-ai/glm-5.3:free",
+                mode="yolo",
+                json_output=True,
+            ),
+            ["opencode", "run", "-m", "openrouter/z-ai/glm-5.3:free", "--format", "json", "explain app.py"],
+        )
+
+    def test_cli_and_repl_wrapper_execution(self):
+        from pocketcode.cli import _handle_slash
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            # Missing binary reports clean 127 error with install hint
+            err_buf = io.StringIO()
+            out_buf = io.StringIO()
+            with mock.patch("shutil.which", return_value=None), mock.patch.object(
+                sys, "stderr", err_buf
+            ), mock.patch.object(sys, "stdout", out_buf):
+                rc_missing = cli_main(["-d", str(ws), "--no-color", "claude"])
+            self.assertEqual(rc_missing, 127)
+            self.assertIn("not installed", err_buf.getvalue())
+            self.assertIn("@anthropic-ai/claude-code", out_buf.getvalue())
+
+            # pc wrappers prints status for all 3 clients
+            wrap_buf = io.StringIO()
+            with mock.patch("shutil.which", side_effect=lambda b: "/usr/bin/codex" if b == "codex" else None), mock.patch.object(
+                sys, "stdout", wrap_buf
+            ):
+                rc_list = cli_main(["--no-color", "wrappers"])
+            self.assertEqual(rc_list, 0)
+            listed = wrap_buf.getvalue()
+            self.assertIn("claude", listed)
+            self.assertIn("codex", listed)
+            self.assertIn("ready (/usr/bin/codex)", listed)
+            self.assertIn("opencode", listed)
+
+            # CLI passthrough works without any API keys
+            with mock.patch("shutil.which", return_value="/usr/bin/codex"), mock.patch(
+                "subprocess.call", return_value=0
+            ) as call_mock:
+                rc_ok = cli_main(["-d", str(ws), "-y", "-m", "gpt-6.2-sol", "codex", "fix", "bug"])
+            self.assertEqual(rc_ok, 0)
+            call_mock.assert_called_once_with(
+                ["codex", "exec", "-m", "gpt-6.2-sol", "--dangerously-bypass-approvals-and-sandbox", "fix bug"],
+                cwd=ws.resolve(),
+            )
+
+            # REPL slash commands work without any API keys
+            agent = Agent(config=Config(mode="auto"), ui=UI(color=False, stream=io.StringIO()), workspace=ws)
+            with mock.patch("shutil.which", return_value="/usr/bin/opencode"), mock.patch(
+                "subprocess.call", return_value=0
+            ) as call_mock:
+                handled, follow = _handle_slash("/opencode explain this file", agent, agent.ui, [])
+            self.assertTrue(handled)
+            self.assertIsNone(follow)
+            call_mock.assert_called_once_with(
+                ["opencode", "run", "explain this file"],
+                cwd=ws.resolve(),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

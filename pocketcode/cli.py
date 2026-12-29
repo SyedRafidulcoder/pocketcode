@@ -33,6 +33,7 @@ from .session import (
 )
 from .tools import execute_tool
 from .ui import UI
+from .wrappers import WRAPPERS, format_wrappers_status, run_wrapper, split_wrapper_argv
 
 try:
     import readline
@@ -42,6 +43,7 @@ except ImportError:  # pragma: no cover
 
 _SLASH_COMMANDS = (
     "/help", "/setup", "/key", "/model", "/provider", "/mode",
+    "/claude", "/codex", "/opencode", "/wrappers",
     "/init", "/memory", "/todos", "/undo", "/review", "/permissions",
     "/ls", "/read", "/grep", "/run", "/add", "/diff",
     "/status", "/cost", "/compact", "/save", "/load", "/sessions",
@@ -207,6 +209,10 @@ def _help_text(ui: UI) -> str:
         ("/model [name]", "Show or switch model"),
         ("/provider [id]", "Switch provider"),
         ("/mode [m]", "ask | auto | yolo | plan"),
+        ("/claude [p]", "Launch Claude Code CLI"),
+        ("/codex [p]", "Launch Codex CLI"),
+        ("/opencode [p]", "Launch OpenCode CLI"),
+        ("/wrappers", "List CLI wrapper status"),
         ("/ls [path]", "List workspace files (offline)"),
         ("/read <f> [a-b]", "Read file with line numbers"),
         ("/grep <pat> [p]", "Search text in workspace"),
@@ -576,6 +582,27 @@ def _handle_slash(
     if cmd == "/setup":
         run_setup_wizard(agent.config, ui)
         return True, None
+    if cmd == "/wrappers":
+        ui.write_line(format_wrappers_status(ui))
+        return True, None
+    if cmd.lstrip("/") in WRAPPERS:
+        wname = cmd.lstrip("/")
+        spec = WRAPPERS[wname]
+        extra: List[str] = []
+        if arg:
+            try:
+                toks = shlex.split(arg)
+            except ValueError:
+                toks = arg.split()
+            if toks and (toks[0].startswith("-") or toks[0] in spec.subcommands):
+                extra = toks
+            else:
+                extra = [arg]
+        mode_arg = agent.config.mode if agent.config.mode != "ask" else None
+        rc = run_wrapper(wname, agent.workspace, ui, extra_args=extra, mode=mode_arg)
+        if rc not in (0, 127, 130):
+            ui.warn(f"{spec.label} exited with code {rc}.")
+        return True, None
     if cmd == "/ls":
         res = execute_tool("list_files", {"path": arg or ".", "depth": 2}, agent.workspace)
         if res.is_error:
@@ -722,7 +749,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "prompt",
         nargs="*",
-        help="Prompt text for one-shot mode, or subcommand: setup | config | providers | sessions",
+        help="Prompt text for one-shot mode, or subcommand: setup | config | providers | sessions | wrappers | claude | codex | opencode",
     )
     parser.add_argument("-p", "--provider", choices=sorted(PROVIDERS.keys()), help="API provider preset")
     parser.add_argument("-m", "--model", help="Model identifier")
@@ -741,8 +768,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    pc_argv, wrapper_name, wrapper_args = split_wrapper_argv(raw_argv)
+
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(pc_argv)
 
     color = False if (args.no_color or args.json) else None
     ui = UI(color=color)
@@ -770,9 +800,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         ui.error(f"Workspace directory not found: {workspace}")
         return 1
 
+    # Delegate directly to external CLI wrappers without requiring a PocketCode API key.
+    if wrapper_name is not None:
+        return run_wrapper(
+            wrapper_name,
+            workspace=workspace,
+            ui=ui,
+            extra_args=wrapper_args,
+            model=args.model,
+            mode="yolo" if args.yes else args.mode,
+            continue_last=args.continue_last,
+            json_output=args.json,
+        )
+
     # Check single-word utility subcommands
     prompt_words = args.prompt or []
-    if len(prompt_words) == 1 and prompt_words[0] in ("setup", "config", "providers", "sessions"):
+    if len(prompt_words) == 1 and prompt_words[0] in ("setup", "config", "providers", "sessions", "wrappers"):
         sub = prompt_words[0]
         if sub == "setup":
             return 0 if run_setup_wizard(config, ui) else 1
@@ -802,6 +845,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         f"  {ui.cyan(item['name'])} "
                         + ui.dim(f"({item['turns']} turns, {item['messages']} msgs, {item['updated_at']})")
                     )
+            return 0
+        if sub == "wrappers":
+            ui.write_line(format_wrappers_status(ui))
             return 0
 
     # Read piped stdin if available

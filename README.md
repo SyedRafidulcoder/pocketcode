@@ -46,7 +46,21 @@ pc "explain @src/main.py"
 git diff | pc "review this diff for bugs"
 pc -y "add unit tests for utils.py and run pytest"
 pc -c    # resume most recent session in this repo
+
+# 4. Wrappers for Claude Code, Codex CLI, and OpenCode CLI
+pc wrappers
+pc claude                    # interactive (or: pc claude "fix failing tests")
+pc -y codex "review git diff"
+pc -m openrouter/z-ai/glm-5.3:free opencode "explain app.py"
 ```
+
+## External CLI Wrappers
+
+Run `claude`, `codex`, or `opencode` directly from PocketCode (from the shell or via `/claude`, `/codex`, `/opencode` in the REPL) without needing a PocketCode API key:
+
+- `pc wrappers` — check which CLIs are installed and see install commands.
+- PocketCode flags before the wrapper name (`-m`, `--mode`, `-y`, `-c`, `-d`, `--json`) are mapped to the target CLI's flags.
+- Flags or subcommands after the wrapper name pass straight through unchanged (e.g. `pc codex exec --json "audit"`).
 
 ## Environment Variables (Alternative to `pc setup`)
 
@@ -90,6 +104,10 @@ Switch anytime with `/mode plan`, `/mode ask`, `/mode auto`, or `/mode yolo`.
 | `/model [name]` | View or switch model |
 | `/provider [id]` | Switch provider preset |
 | `/mode [m]` | Switch permission mode |
+| `/claude [p]` | Launch Claude Code CLI *(no PocketCode API key needed)* |
+| `/codex [p]` | Launch Codex CLI *(no PocketCode API key needed)* |
+| `/opencode [p]` | Launch OpenCode CLI *(no PocketCode API key needed)* |
+| `/wrappers` | Show install status for wrapped CLIs |
 | `/ls [path]` | List workspace files *(no API key needed)* |
 | `/read <file> [a-b]` | Read file with line numbers *(no API key needed)* |
 | `/grep <pat> [path]` | Search text in workspace *(no API key needed)* |
