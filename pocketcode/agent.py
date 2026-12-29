@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import platform
 import re
 import time
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set
 
 from .config import Config, is_termux
+from .mcp import PREFIX as MCP_PREFIX, MCPManager, clean
 from .providers import ModelResponse, ProviderError, complete
 from .session import Session, find_project_instructions
 from .tools import (
@@ -118,7 +120,9 @@ class Agent:
         session: Optional[Session] = None,
         non_interactive: bool = False,
         completion_fn: Optional[Callable[..., ModelResponse]] = None,
+        mcp: Optional[MCPManager] = None,
     ):
+        self.mcp = mcp
         self.config = config
         self.ui = ui
         self.workspace = workspace.resolve()
@@ -156,7 +160,11 @@ class Agent:
         if self.config.mode == "plan":
             allowed = READ_ONLY_TOOLS | META_TOOLS
             return [t for t in TOOL_SCHEMAS if t["name"] in allowed]
-        return TOOL_SCHEMAS
+        if self.mcp is None:
+            return TOOL_SCHEMAS
+        for message in self.mcp.connect():
+            self.ui.warn(message)
+        return TOOL_SCHEMAS + self.mcp.schemas
 
     def _needs_confirmation(self, tool_name: str) -> bool:
         if tool_name in READ_ONLY_TOOLS or tool_name in META_TOOLS:
@@ -193,12 +201,13 @@ class Agent:
         self.session.turns += 1
         task = self.config.mode == "task"
         system_prompt = build_system_prompt(self.workspace, self.config.mode, self.session.active_task)
-        tools = self._active_tools()
         # Anthropic requires tool definitions once the history contains tool calls.
         has_calls = any(m.get("tool_calls") for m in self.session.messages)
-        if not task and is_simple_query(user_text):
-            if not (has_calls and self.config.preset().protocol == "anthropic"):
-                tools = []
+        needs_tools = task or not is_simple_query(user_text) or (
+            has_calls and self.config.preset().protocol == "anthropic"
+        )
+        # Skipped for small talk so MCP servers are not started needlessly.
+        tools = self._active_tools() if needs_tools else []
         effort = self.config.reasoning_effort
         if task and effort == "low":
             effort = "medium"
@@ -289,9 +298,10 @@ class Agent:
                     )
                     continue
 
-                summary = summarize_tool_call(tc.name, tc.arguments)
+                is_mcp = self.mcp is not None and tc.name.startswith(MCP_PREFIX)
+                summary = clean(summarize_tool_call(tc.name, tc.arguments)) if is_mcp else summarize_tool_call(tc.name, tc.arguments)
                 is_write = tc.name in WRITE_TOOLS
-                is_exec = tc.name in EXEC_TOOLS
+                is_exec = tc.name in EXEC_TOOLS or is_mcp
                 self.ui.tool_start(summary, is_write=is_write, is_exec=is_exec)
 
                 # Block mutating tools in plan mode even if model hallucinates one.
@@ -322,7 +332,12 @@ class Agent:
                         )
                         continue
 
-                    preview = preview_tool_call(tc.name, tc.arguments, self.workspace)
+                    if is_mcp:
+                        preview = clean(json.dumps(tc.arguments, indent=2, ensure_ascii=False))
+                        if len(preview) > 1500:
+                            preview = preview[:1500] + f"\n... ({len(preview) - 1500} more chars)"
+                    else:
+                        preview = preview_tool_call(tc.name, tc.arguments, self.workspace)
                     decision, note = self.ui.confirm_tool(tc.name, summary, preview)
                     if decision == "always":
                         self.always_allowed.add(tc.name)
@@ -346,7 +361,10 @@ class Agent:
 
                 cp = capture_checkpoint(tc.name, tc.arguments, self.workspace)
                 workspace_only = tc.name in READ_ONLY_TOOLS and self._workspace_only()
-                tool_res = execute_tool(tc.name, tc.arguments, self.workspace, workspace_only)
+                if is_mcp:
+                    tool_res = self.mcp.call(tc.name, tc.arguments if isinstance(tc.arguments, dict) else {})
+                else:
+                    tool_res = execute_tool(tc.name, tc.arguments, self.workspace, workspace_only)
                 if cp is not None and not tool_res.is_error:
                     self.undo_stack.append(cp)
                     if len(self.undo_stack) > 30:

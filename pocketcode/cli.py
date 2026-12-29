@@ -25,6 +25,7 @@ from .config import (
     is_termux,
     load_config,
 )
+from .mcp import MCPManager, run_command as run_mcp_command
 from .providers import ProviderError
 from .session import (
     Session,
@@ -46,7 +47,7 @@ except ImportError:  # pragma: no cover
 _SLASH_COMMANDS = (
     "/help", "/setup", "/key", "/model", "/provider", "/mode",
     "/task", "/persistent", "/effort",
-    "/claude", "/codex", "/opencode", "/wrappers",
+    "/claude", "/codex", "/opencode", "/wrappers", "/mcp",
     "/init", "/memory", "/todos", "/undo", "/review", "/permissions",
     "/ls", "/read", "/grep", "/run", "/add", "/diff",
     "/status", "/cost", "/compact", "/save", "/load", "/sessions",
@@ -219,6 +220,7 @@ def _help_text(ui: UI) -> str:
         ("/codex [p]", "Launch Codex CLI"),
         ("/opencode [p]", "Launch OpenCode CLI"),
         ("/wrappers", "List CLI wrapper status"),
+        ("/mcp [cmd]", "Manage MCP servers"),
         ("/ls [path]", "List workspace files (offline)"),
         ("/read <f> [a-b]", "Read file with line numbers"),
         ("/grep <pat> [p]", "Search text in workspace"),
@@ -681,6 +683,16 @@ def _handle_slash(
     if cmd == "/setup":
         run_setup_wizard(agent.config, ui)
         return True, None
+    if cmd == "/mcp":
+        try:
+            toks = shlex.split(arg)
+        except ValueError as e:
+            ui.error(str(e))
+            return True, None
+        if agent.mcp is None:
+            agent.mcp = MCPManager(agent.workspace)
+        run_mcp_command(toks, agent.mcp, ui)
+        return True, None
     if cmd == "/wrappers":
         ui.write_line(format_wrappers_status(ui))
         return True, None
@@ -871,6 +883,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Handled before argparse/wrappers so server commands keep their own flags.
+    mcp_subs = ("list", "add", "remove", "rm", "trust", "untrust", "help")
+    if raw_argv[:1] == ["mcp"] and (len(raw_argv) == 1 or raw_argv[1] in mcp_subs):
+        return run_mcp_command(raw_argv[1:], MCPManager(Path.cwd().resolve()), UI())
+
     pc_argv, wrapper_name, wrapper_args = split_wrapper_argv(raw_argv)
 
     parser = _build_parser()
@@ -994,6 +1011,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if resumed and session.mode in VALID_MODES and not args.mode and not args.yes:
         config.mode = session.mode
 
+    mcp = MCPManager(workspace)
+
     # One-shot mode
     if one_shot_prompt:
         if not _has_ai_key(config):
@@ -1028,6 +1047,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     workspace=workspace,
                     session=session,
                     non_interactive=True,
+                    mcp=mcp,
                 )
                 res = agent.run_turn(one_shot_prompt)
             finally:
@@ -1053,6 +1073,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             workspace=workspace,
             session=session,
             non_interactive=not sys.stdin.isatty(),
+            mcp=mcp,
         )
         res = agent.run_turn(one_shot_prompt)
         if res.error:
@@ -1062,7 +1083,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Interactive REPL mode (works without an API key; AI prompts ask for one when used)
     _setup_readline(workspace)
-    agent = Agent(config=config, ui=ui, workspace=workspace, session=session, non_interactive=False)
+    agent = Agent(config=config, ui=ui, workspace=workspace, session=session, non_interactive=False, mcp=mcp)
 
     ui.header(
         version=__version__,

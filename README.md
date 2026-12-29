@@ -62,6 +62,25 @@ Run `claude`, `codex`, or `opencode` directly from PocketCode (from the shell or
 - PocketCode flags before the wrapper name (`-m`, `--mode`, `-y`, `-c`, `-d`, `--json`) are mapped to the target CLI's flags.
 - Flags or subcommands after the wrapper name pass straight through unchanged (e.g. `pc codex exec --json "audit"`).
 
+## MCP Servers
+
+Connect [Model Context Protocol](https://modelcontextprotocol.io) tool servers (stdio or Streamable HTTP):
+
+```sh
+pc mcp add fs -- npx -y @modelcontextprotocol/server-filesystem .
+pc mcp add docs https://example.com/mcp -H 'Authorization: Bearer ${DOCS_TOKEN}'
+pc mcp list
+pc mcp remove fs
+```
+
+Inside the REPL use `/mcp` (also `/mcp reload`).
+
+- Servers are saved in `~/.config/pocketcode/mcp.json`, using the common `mcpServers` format.
+- A repo's `.mcp.json` is ignored until you run `pc mcp trust`, because it can run commands. Editing the file revokes trust.
+- MCP tool calls ask for approval (except in `yolo` mode or after `a`lways) and are blocked in `plan` mode.
+- Model API key variables are not passed to stdio servers unless listed under `env`.
+- Tools only; resources, prompts and OAuth login are not supported. Servers that speak only the 2026-07-28 stateless protocol will not connect.
+
 ## Environment Variables (Alternative to `pc setup`)
 
 | Provider | Env Var |
