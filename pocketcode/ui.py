@@ -104,30 +104,7 @@ class UI:
         phone_color = "38;5;51"
 
         self.write_line()
-        if w >= 63:
-            phone = [
-                " .-----. ",
-                " | >_  | ",
-                " | ... | ",
-                " |_____| ",
-                " '-(o)-' ",
-            ]
-            word = [
-                r"  ____            _        _    ____          _      ",
-                r" |  _ \ ___   ___| | _____| |_ / ___|___   __| | ___ ",
-                " | |_) / _ \\ / __| |/ / _ \\ __| |   / _ \\ / _` |/ _ \\",
-                r" |  __/ (_) | (__|   <  __/ |_| |__| (_) | (_| |  __/",
-                r" |_|   \___/ \___|_|\_\___|\__|\____\___/ \__,_|\___|",
-            ]
-            for idx, (ph, wd) in enumerate(zip(phone, word)):
-                pal = palette_top if idx < 2 else palette_bot
-                if idx == 1 and self.color:
-                    ph_s = self.c(" | ", phone_color) + self.bold(self.green(">_")) + self.c("  | ", phone_color)
-                else:
-                    ph_s = self.c(ph, phone_color)
-                self.write_line(ph_s + self._gradient_line(wd, pal))
-            self.write_line(self.dim(f"          pocket coding agent  *  v{version}  *  {env}"))
-        elif w >= 43:
+        if w >= 43:
             phone = [
                 " .-----. ",
                 " | >_  | ",
