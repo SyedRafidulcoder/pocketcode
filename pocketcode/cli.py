@@ -17,6 +17,8 @@ from . import __version__
 from .agent import Agent
 from .config import (
     PROVIDERS,
+    VALID_EFFORTS,
+    VALID_MODES,
     Config,
     config_path,
     history_path,
@@ -43,6 +45,7 @@ except ImportError:  # pragma: no cover
 
 _SLASH_COMMANDS = (
     "/help", "/setup", "/key", "/model", "/provider", "/mode",
+    "/task", "/persistent", "/effort",
     "/claude", "/codex", "/opencode", "/wrappers",
     "/init", "/memory", "/todos", "/undo", "/review", "/permissions",
     "/ls", "/read", "/grep", "/run", "/add", "/diff",
@@ -208,7 +211,10 @@ def _help_text(ui: UI) -> str:
         ("/key [id]", "Set or update API key"),
         ("/model [name]", "Show or switch model"),
         ("/provider [id]", "Switch provider"),
-        ("/mode [m]", "ask | auto | yolo | plan"),
+        ("/mode [m]", "ask | auto | yolo | plan | task"),
+        ("/task [goal]", "Toggle task mode or run task"),
+        ("/persistent", "Auto-save & resume session"),
+        ("/effort [lvl]", "none | low | medium | high"),
         ("/claude [p]", "Launch Claude Code CLI"),
         ("/codex [p]", "Launch Codex CLI"),
         ("/opencode [p]", "Launch OpenCode CLI"),
@@ -377,6 +383,10 @@ def _show_status(agent: Agent, ui: UI) -> None:
     ui.write_line(f"base_url : {cfg.resolve_base_url()}")
     ui.write_line(f"api_key  : {_mask_key(cfg.resolve_api_key())} [{src}]")
     ui.write_line(f"mode     : {cfg.mode}")
+    ui.write_line(f"effort   : {cfg.reasoning_effort}")
+    ui.write_line(f"persist  : {cfg.persistent}")
+    if s.active_task:
+        ui.write_line(f"task     : {s.active_task}")
     ui.write_line(f"stream   : {cfg.stream}")
     ui.write_line(f"notify   : {cfg.notify_on_done}")
     ui.write_line(f"dir      : {_short_cwd(agent.workspace)}")
@@ -421,6 +431,7 @@ def _handle_slash(
     if cmd == "/clear":
         agent.session.clear()
         agent.always_allowed.clear()
+        agent.read_scope = None
         pending_attachments.clear()
         ui.success("Conversation cleared.")
         return True, None
@@ -484,13 +495,98 @@ def _handle_slash(
         ui.success(f"Saved key for {target} ({_mask_key(new_key)})")
         return True, None
     if cmd == "/mode":
+        opts = ", ".join(VALID_MODES)
         if not arg:
-            ui.info(f"Mode: {agent.config.mode} (options: ask, auto, yolo, plan)")
-        elif arg.lower() in ("ask", "auto", "yolo", "plan"):
+            ui.info(f"Mode: {agent.config.mode} (options: {opts})")
+        elif arg.lower() in VALID_MODES:
             agent.config.mode = arg.lower()
+            agent.sync_and_save()
             ui.success(f"Mode set to {agent.config.mode}")
         else:
-            ui.error("Invalid mode. Choose: ask, auto, yolo, plan")
+            ui.error(f"Invalid mode. Choose: {opts}")
+        return True, None
+    if cmd == "/task":
+        low = arg.lower()
+        if not arg:
+            if agent.config.mode == "task":
+                prev = getattr(agent, "_prev_mode", "ask")
+                agent.config.mode = prev if prev != "task" else "ask"
+                agent.sync_and_save()
+                ui.success(f"Task mode OFF (back to {agent.config.mode}).")
+            else:
+                agent._prev_mode = agent.config.mode  # type: ignore[attr-defined]
+                agent.config.mode = "task"
+                agent.sync_and_save()
+                ui.success("Task mode ON (focused multi-step edits, auto-approve writes, higher step limit).")
+            return True, None
+        if low == "on":
+            if agent.config.mode != "task":
+                agent._prev_mode = agent.config.mode  # type: ignore[attr-defined]
+            agent.config.mode = "task"
+            agent.sync_and_save()
+            ui.success("Task mode ON.")
+            return True, None
+        if low in ("off", "stop", "done", "clear"):
+            prev = getattr(agent, "_prev_mode", "ask")
+            agent.config.mode = prev if prev != "task" else "ask"
+            agent.session.active_task = ""
+            agent.sync_and_save()
+            ui.success(f"Task mode OFF (back to {agent.config.mode}).")
+            return True, None
+        if low == "status":
+            ui.write_line(f"task mode : {'ON' if agent.config.mode == 'task' else 'OFF'}")
+            ui.write_line(f"active    : {agent.session.active_task or '(none)'}")
+            ui.show_todos(agent.session.todos)
+            return True, None
+        if not _has_ai_key(agent.config):
+            ui.warn(_missing_key_message(agent.config, "/task"))
+            return True, None
+        if agent.config.mode != "task":
+            agent._prev_mode = agent.config.mode  # type: ignore[attr-defined]
+        agent.config.mode = "task"
+        agent.session.active_task = arg
+        agent.sync_and_save()
+        ui.info(f"Task mode ON: {arg}")
+        return True, arg
+    if cmd == "/persistent":
+        low = arg.lower()
+        if low == "status":
+            ui.write_line(f"persistent : {'ON' if agent.config.persistent else 'OFF'}")
+            ui.write_line(f"session    : {agent.session.name or '(unsaved)'}")
+            ui.write_line(f"turns      : {agent.session.turns} ({len(agent.session.messages)} msgs)")
+            ui.write_line(f"mode       : {agent.config.mode}")
+            if agent.session.active_task:
+                ui.write_line(f"task       : {agent.session.active_task}")
+            return True, None
+        if not low:
+            target = not agent.config.persistent
+        elif low in ("on", "true", "1"):
+            target = True
+        elif low in ("off", "false", "0"):
+            target = False
+        else:
+            ui.error("Usage: /persistent [on | off | status]")
+            return True, None
+        agent.config.persistent = target
+        agent.config.mode = agent.config.mode
+        agent.config.save()
+        if target:
+            saved = agent.sync_and_save()
+            name_note = f" (session '{saved.stem}')" if saved else ""
+            ui.success(f"Persistent mode ON{name_note}. Auto-saving after every step and auto-resuming on start.")
+        else:
+            ui.success("Persistent mode OFF.")
+        return True, None
+    if cmd == "/effort":
+        opts = ", ".join(VALID_EFFORTS)
+        if not arg:
+            ui.info(f"Reasoning effort: {agent.config.reasoning_effort} (options: {opts})")
+        elif arg.lower() in VALID_EFFORTS:
+            agent.config.reasoning_effort = arg.lower()
+            agent.config.save()
+            ui.success(f"Reasoning effort set to {agent.config.reasoning_effort}")
+        else:
+            ui.error(f"Invalid effort. Choose: {opts}")
         return True, None
     if cmd == "/notify":
         agent.config.notify_on_done = not agent.config.notify_on_done
@@ -542,11 +638,14 @@ def _handle_slash(
     if cmd == "/permissions":
         if arg.lower() == "clear":
             agent.always_allowed.clear()
+            agent.read_scope = None
+            agent.sync_and_save()
             ui.success("Cleared session auto-approvals.")
         else:
             ui.write_line(f"mode    : {agent.config.mode}")
             allowed = ", ".join(sorted(agent.always_allowed)) if agent.always_allowed else "(none)"
             ui.write_line(f"allowed : {allowed}")
+            ui.write_line(f"reads   : {agent.read_scope or 'not chosen yet'}")
             ui.write_line(ui.dim("Use `/permissions clear` to reset session approvals."))
         return True, None
     if cmd == "/review":
@@ -682,8 +781,11 @@ def _handle_slash(
             return True, None
         try:
             agent.session = Session.load(arg)
+            agent.always_allowed = set(agent.session.always_allowed)
+            if agent.session.mode in VALID_MODES:
+                agent.config.mode = agent.session.mode
             ui.success(f"Loaded '{agent.session.name}' ({len(agent.session.messages)} msgs)")
-        except FileNotFoundError as e:
+        except (FileNotFoundError, ValueError, OSError) as e:
             ui.error(str(e))
         return True, None
     if cmd == "/sessions":
@@ -754,7 +856,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-p", "--provider", choices=sorted(PROVIDERS.keys()), help="API provider preset")
     parser.add_argument("-m", "--model", help="Model identifier")
     parser.add_argument("--base-url", help="Override API base URL")
-    parser.add_argument("--mode", choices=["ask", "auto", "yolo", "plan"], help="Permission mode")
+    parser.add_argument("--mode", choices=list(VALID_MODES), help="Permission mode")
     parser.add_argument("-y", "--yes", action="store_true", help="Auto-approve all tools (same as --mode yolo)")
     parser.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="Continue the most recent session")
     parser.add_argument("-r", "--resume", metavar="SESSION", help="Resume a saved session")
@@ -869,7 +971,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             session = Session.load(args.resume)
             resumed = True
-        except FileNotFoundError as e:
+        except (FileNotFoundError, ValueError, OSError) as e:
             ui.error(str(e))
             return 1
     elif args.continue_last:
@@ -878,8 +980,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 session = Session.load(latest)
                 resumed = True
-            except FileNotFoundError:
+            except (FileNotFoundError, ValueError, OSError):
                 pass
+    elif config.persistent:
+        latest = last_session_name(workspace=workspace, require_workspace_match=True)
+        if latest:
+            try:
+                session = Session.load(latest)
+                resumed = True
+            except (FileNotFoundError, ValueError, OSError):
+                pass
+
+    if resumed and session.mode in VALID_MODES and not args.mode and not args.yes:
+        config.mode = session.mode
 
     # One-shot mode
     if one_shot_prompt:
@@ -960,8 +1073,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         termux=is_termux(),
         has_key=_has_ai_key(config),
     )
+    if config.persistent:
+        ui.write_line(ui.dim("persistent: ON (auto-saves every step & auto-resumes workspace session)"))
     if resumed:
         ui.info(f"Resumed session '{session.name}' ({len(session.messages)} msgs)")
+        if session.active_task:
+            ui.write_line(ui.dim(f"  active task: {session.active_task}"))
         if session.todos:
             ui.show_todos(session.todos)
     elif args.continue_last:
@@ -1026,7 +1143,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if tok > 0:
                     ui.write_line(
                         ui.dim(
-                            f"  [{res.turn_input_tokens:,} in / {res.turn_output_tokens:,} out"
+                            f"  [{res.elapsed_s:.1f}s | {res.turn_input_tokens:,} in / {res.turn_output_tokens:,} out"
                             f" | session {_format_cost(agent.session)}]"
                         )
                     )
@@ -1035,6 +1152,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         _save_readline()
 
     if agent.session.messages:
+        agent.session.mode = agent.config.mode
+        agent.session.always_allowed = sorted(agent.always_allowed)
         saved = agent.session.save()
         ui.write_line(
             ui.dim(

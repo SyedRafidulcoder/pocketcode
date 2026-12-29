@@ -3,15 +3,43 @@
 from __future__ import annotations
 
 import json
+import socket
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from . import __version__
 from .config import Config
 
 ANTHROPIC_VERSION = "2023-06-01"
-DEFAULT_TIMEOUT = 120
+DEFAULT_TIMEOUT = 60
+
+
+def resolve_reasoning_effort(config: Config, override: Optional[str] = None) -> Optional[str]:
+    """Map configured reasoning effort to a provider-compatible chat-completions value."""
+    raw = (config.reasoning_effort if override is None else override).strip().lower()
+    if raw in ("", "default"):
+        return None
+    provider = config.provider.lower()
+    model = config.model.lower()
+    if provider == "openrouter":
+        return raw
+    if provider == "openai":
+        if raw == "none" and any(k in model for k in ("gpt-6.2", "gpt-6.3", "gpt-6-astra", "gpt-6.1-sol")):
+            return "low"
+        return raw
+    if provider == "gemini":
+        if raw in ("none", "minimal") and ("gemini-3" in model or "gemini-4" in model or "gemini-helium" in model):
+            return "low"
+        return raw
+    if provider == "groq":
+        if "qwen" in model:
+            return "none" if raw in ("none", "minimal", "low") else None
+        if "gpt-oss" in model:
+            return "low" if raw in ("none", "minimal") else raw
+        return None
+    return None
 
 
 class ProviderError(RuntimeError):
@@ -248,7 +276,7 @@ def _call_anthropic(
         "Accept": "text/event-stream" if stream else "application/json",
         "x-api-key": api_key,
         "anthropic-version": ANTHROPIC_VERSION,
-        "User-Agent": "pocketcode/0.1.0",
+        "User-Agent": f"pocketcode/{__version__}",
     }
     for k, v in config.preset().extra_headers:
         headers[k] = v
@@ -260,8 +288,9 @@ def _call_anthropic(
         method="POST",
     )
 
+    timeout = config.request_timeout if getattr(config, "request_timeout", 0) > 0 else DEFAULT_TIMEOUT
     try:
-        with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             if not stream:
                 data = json.loads(resp.read().decode("utf-8"))
                 return _parse_anthropic_json(data, on_text_delta)
@@ -269,7 +298,15 @@ def _call_anthropic(
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
         raise ProviderError(_extract_error_message(body, e.code), status=e.code) from e
+    except (TimeoutError, socket.timeout) as e:
+        raise ProviderError(
+            f"Request timed out after {timeout}s. Try a faster model or check network."
+        ) from e
     except urllib.error.URLError as e:
+        if isinstance(e.reason, (TimeoutError, socket.timeout)):
+            raise ProviderError(
+                f"Request timed out after {timeout}s. Try a faster model or check network."
+            ) from e
         raise ProviderError(f"Network error: {e.reason}") from e
 
 
@@ -388,6 +425,8 @@ def _call_openai(
     tools: List[Dict[str, Any]],
     on_text_delta: Optional[Callable[[str], None]] = None,
     stream: bool = True,
+    reasoning_effort: Optional[str] = None,
+    on_status: Optional[Callable[[str], None]] = None,
 ) -> ModelResponse:
     preset = config.preset()
     api_key = config.resolve_api_key()
@@ -410,18 +449,23 @@ def _call_openai(
     if tools:
         payload["tools"] = _to_openai_tools(tools)
         payload["tool_choice"] = "auto"
+    effort = resolve_reasoning_effort(config, reasoning_effort)
+    if effort is not None:
+        payload["reasoning_effort"] = effort
     if config.temperature is not None:
         payload["temperature"] = config.temperature
 
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream" if stream else "application/json",
-        "User-Agent": "pocketcode/0.1.0",
+        "User-Agent": f"pocketcode/{__version__}",
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     for k, v in preset.extra_headers:
         headers[k] = v
+
+    timeout = config.request_timeout if getattr(config, "request_timeout", 0) > 0 else DEFAULT_TIMEOUT
 
     def _send(body_dict: Dict[str, Any]) -> ModelResponse:
         req = urllib.request.Request(
@@ -430,27 +474,37 @@ def _call_openai(
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             if not stream:
                 data = json.loads(resp.read().decode("utf-8"))
                 return _parse_openai_json(data, on_text_delta)
-            return _parse_openai_stream(resp, on_text_delta)
+            return _parse_openai_stream(resp, on_text_delta, on_status=on_status)
 
-    try:
-        return _send(payload)
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        # Some OpenAI-compatible servers reject stream_options with 400.
-        if stream and e.code == 400 and "stream_options" in body:
-            payload.pop("stream_options", None)
-            try:
-                return _send(payload)
-            except urllib.error.HTTPError as e2:
-                body2 = e2.read().decode("utf-8", errors="replace")
-                raise ProviderError(_extract_error_message(body2, e2.code), status=e2.code) from e2
-        raise ProviderError(_extract_error_message(body, e.code), status=e.code) from e
-    except urllib.error.URLError as e:
-        raise ProviderError(f"Network error: {e.reason}") from e
+    for _attempt in range(3):
+        try:
+            return _send(payload)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")
+            if e.code == 400:
+                if stream and "stream_options" in body and "stream_options" in payload:
+                    payload.pop("stream_options", None)
+                    continue
+                if "reasoning" in body.lower() and "reasoning_effort" in payload:
+                    payload.pop("reasoning_effort", None)
+                    continue
+            raise ProviderError(_extract_error_message(body, e.code), status=e.code) from e
+        except (TimeoutError, socket.timeout) as e:
+            raise ProviderError(
+                f"Request timed out after {timeout}s. Try a faster model, /effort none, or check network."
+            ) from e
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, (TimeoutError, socket.timeout)):
+                raise ProviderError(
+                    f"Request timed out after {timeout}s. Try a faster model, /effort none, or check network."
+                ) from e
+            raise ProviderError(f"Network error: {e.reason}") from e
+
+    raise ProviderError("Request failed after compatibility retries.")
 
 
 def _parse_openai_json(
@@ -493,12 +547,15 @@ def _parse_openai_json(
 
 
 def _parse_openai_stream(
-    resp, on_text_delta: Optional[Callable[[str], None]]
+    resp,
+    on_text_delta: Optional[Callable[[str], None]],
+    on_status: Optional[Callable[[str], None]] = None,
 ) -> ModelResponse:
     text_parts: List[str] = []
     tc_acc: Dict[int, Dict[str, str]] = {}
     stop_reason = ""
     usage = Usage()
+    announced_thinking = False
 
     for _event_name, data_str in _iter_sse_events(resp):
         if data_str == "[DONE]":
@@ -526,6 +583,15 @@ def _parse_openai_stream(
         if choice.get("finish_reason"):
             stop_reason = str(choice["finish_reason"])
         delta = choice.get("delta") or {}
+
+        if (
+            not announced_thinking
+            and not text_parts
+            and (delta.get("reasoning") or delta.get("reasoning_content"))
+        ):
+            announced_thinking = True
+            if on_status:
+                on_status("thinking...")
 
         content = delta.get("content")
         if content:
@@ -571,10 +637,21 @@ def complete(
     tools: List[Dict[str, Any]],
     on_text_delta: Optional[Callable[[str], None]] = None,
     stream: Optional[bool] = None,
+    reasoning_effort: Optional[str] = None,
+    on_status: Optional[Callable[[str], None]] = None,
 ) -> ModelResponse:
     """Send a completion request using the active provider's protocol."""
     use_stream = config.stream if stream is None else stream
     protocol = config.preset().protocol
     if protocol == "anthropic":
         return _call_anthropic(config, system_prompt, messages, tools, on_text_delta, use_stream)
-    return _call_openai(config, system_prompt, messages, tools, on_text_delta, use_stream)
+    return _call_openai(
+        config,
+        system_prompt,
+        messages,
+        tools,
+        on_text_delta,
+        use_stream,
+        reasoning_effort=reasoning_effort,
+        on_status=on_status,
+    )

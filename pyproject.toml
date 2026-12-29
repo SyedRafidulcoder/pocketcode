@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Lightweight, zero-dependency mobile coding CLI for Termux using your own API keys."
 readme = "README.md"
 requires-python = ">=3.9"
+license = { file = "LICENSE" }
 dependencies = []
 
 [project.scripts]

@@ -265,6 +265,23 @@ class UI:
                 return ("note", note)
             self.write_line(self.dim("  Tap y, n, a, or s."))
 
+    def choose_read_scope(self, workspace: str) -> str:
+        """Ask where the model may read. Anything but an explicit 'd' stays in the workspace."""
+        self.write_line(f"  Workspace: {workspace}")
+        while True:
+            try:
+                self.write(f"  Let AI read? [{self.green('w')}]orkspace only, full [{self.red('d')}]evice: ")
+                raw = sys.stdin.readline()
+            except KeyboardInterrupt:
+                self.write_line()
+                return "workspace"
+            ans = raw.strip().lower()
+            if not raw or ans in ("", "w", "workspace"):
+                return "workspace"
+            if ans in ("d", "device"):
+                return "device"
+            self.write_line(self.dim("  Tap w or d."))
+
     def print_wrapped(self, text: str, prefix: str = "") -> None:
         w = max(30, self.width() - len(prefix))
         for para in text.splitlines():

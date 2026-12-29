@@ -138,3 +138,11 @@ Switch anytime with `/mode plan`, `/mode ask`, `/mode auto`, or `/mode yolo`.
 ```sh
 python3 -m unittest discover -s tests -v
 ```
+
+## Read access
+
+On the first AI file read of a session, PocketCode asks whether the model may read the workspace only or the full device. Non-interactive runs are workspace only. `/permissions clear` asks again. Shell commands are not covered by this setting.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

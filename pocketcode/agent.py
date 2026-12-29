@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import platform
+import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set
@@ -26,13 +28,50 @@ from .tools import (
 from .ui import UI
 
 
-def build_system_prompt(workspace: Path, mode: str) -> str:
+TASK_MAX_STEPS = 60
+_TRIM_KEEP_RECENT = 6
+_TRIM_OVER = 1500
+
+_GREETINGS = {"hi", "hello", "hey", "yo", "thanks", "thank you", "ok", "okay", "good morning", "good night"}
+_NEEDS_TOOLS = re.compile(
+    r"[@/\\`]|\w\.\w|\b(this|that|these|my|our|it|here|file|files|folder|repo|project|code|error|bug|"
+    r"run|list|read|fix|edit|write|create|add|delete|test|install|search|find|git)\b"
+)
+
+
+def is_simple_query(text: str) -> bool:
+    """True only for greetings and short general questions that need no tools."""
+    t = text.strip().lower()
+    if not t or "\n" in t or len(t) > 120:
+        return False
+    bare = t.rstrip("!.? ")
+    if bare in _GREETINGS:
+        return True
+    if not re.match(r"(what is|what are|what's|define) ", bare):
+        return False
+    return not _NEEDS_TOOLS.search(bare)
+
+
+def _trim_messages_for_request(messages: List[Dict]) -> List[Dict]:
+    """Return a copy with large, old tool output shortened. The session is not changed."""
+    cutoff = len(messages) - _TRIM_KEEP_RECENT
+    out = []
+    for i, msg in enumerate(messages):
+        content = msg.get("content")
+        if i < cutoff and msg.get("role") == "tool" and isinstance(content, str) and len(content) > _TRIM_OVER:
+            msg = {**msg, "content": content[:500] + "\n[old tool output trimmed]"}
+        out.append(msg)
+    return out
+
+
+def build_system_prompt(workspace: Path, mode: str, active_task: str = "") -> str:
     env_label = "Termux (Android)" if is_termux() else f"{platform.system()} {platform.machine()}"
     mode_note = {
         "ask": "You can inspect files freely and request edits/commands (user confirms writes and shell commands).",
         "auto": "File edits are auto-approved; shell commands require user confirmation.",
         "yolo": "All tools run without confirmation. Be extra careful with destructive commands.",
         "plan": "PLAN MODE (read-only): write_file, edit_file, and run_command are blocked. Inspect and propose a clear plan.",
+        "task": "TASK MODE: work through the whole goal step by step. File edits are auto-approved; shell commands require user confirmation.",
     }.get(mode, "")
     lines = [
         "You are PocketCode, a concise, expert coding agent running in a mobile terminal.",
@@ -48,6 +87,10 @@ def build_system_prompt(workspace: Path, mode: str) -> str:
         "- After making edits, run relevant tests or checks if helpful.",
         "- Avoid overly wide tables or verbose boilerplate.",
     ]
+    if mode == "task" and active_task:
+        lines.append("")
+        lines.append(f"Active task: {active_task}")
+        lines.append("Track progress with manage_todos and verify the result before finishing.")
     extra = find_project_instructions(workspace)
     if extra:
         lines.append("")
@@ -63,6 +106,7 @@ class RunResult:
     error: Optional[str] = None
     turn_input_tokens: int = 0
     turn_output_tokens: int = 0
+    elapsed_s: float = 0.0
 
 
 class Agent:
@@ -82,9 +126,22 @@ class Agent:
         if not self.session.workspace:
             self.session.workspace = str(self.workspace)
         self.non_interactive = non_interactive
-        self.always_allowed: Set[str] = set()
+        self.always_allowed: Set[str] = set(self.session.always_allowed)
+        self.read_scope: Optional[str] = None  # "workspace" or "device", asked on first read
         self.undo_stack: List[EditCheckpoint] = []
         self._complete = completion_fn or complete
+
+    def sync_and_save(self) -> Optional[Path]:
+        """Copy mode and approvals into the session; write it if persistent mode is on."""
+        self.session.mode = self.config.mode
+        self.session.always_allowed = sorted(self.always_allowed)
+        if not self.config.persistent:
+            return None
+        try:
+            return self.session.save()
+        except OSError as e:
+            self.ui.warn(f"Auto-save failed: {e}")
+            return None
 
     def undo_last_edit(self) -> tuple[bool, str]:
         if not self.undo_stack:
@@ -109,19 +166,48 @@ class Agent:
         mode = self.config.mode
         if mode == "yolo":
             return False
-        if mode == "auto" and tool_name in WRITE_TOOLS:
+        if mode in ("auto", "task") and tool_name in WRITE_TOOLS:
             return False
         return True
 
+    def _workspace_only(self) -> bool:
+        """Ask once per session how far the model's read tools may reach."""
+        if self.read_scope is None:
+            if self.non_interactive:
+                return True
+            self.read_scope = self.ui.choose_read_scope(str(self.workspace))
+        return self.read_scope != "device"
+
     def run_turn(self, user_text: str) -> RunResult:
+        started = time.monotonic()
+        result = RunResult()
+        try:
+            self._run_steps(user_text, result)
+        finally:
+            result.elapsed_s = time.monotonic() - started
+            self.sync_and_save()
+        return result
+
+    def _run_steps(self, user_text: str, result: RunResult) -> RunResult:
         self.session.messages.append({"role": "user", "content": user_text})
         self.session.turns += 1
-        result = RunResult()
-        system_prompt = build_system_prompt(self.workspace, self.config.mode)
+        task = self.config.mode == "task"
+        system_prompt = build_system_prompt(self.workspace, self.config.mode, self.session.active_task)
         tools = self._active_tools()
+        # Anthropic requires tool definitions once the history contains tool calls.
+        has_calls = any(m.get("tool_calls") for m in self.session.messages)
+        if not task and is_simple_query(user_text):
+            if not (has_calls and self.config.preset().protocol == "anthropic"):
+                tools = []
+        effort = self.config.reasoning_effort
+        if task and effort == "low":
+            effort = "medium"
+        max_steps = max(self.config.max_steps, TASK_MAX_STEPS) if task else self.config.max_steps
 
-        for step in range(1, self.config.max_steps + 1):
+        for step in range(1, max_steps + 1):
             result.steps = step
+            if step > 1:
+                self.sync_and_save()
             streamed_any = False
 
             def on_delta(chunk: str) -> None:
@@ -134,10 +220,12 @@ class Agent:
                 response = self._complete(
                     self.config,
                     system_prompt,
-                    self.session.messages,
+                    _trim_messages_for_request(self.session.messages),
                     tools,
                     on_text_delta=on_delta,
                     stream=self.config.stream,
+                    reasoning_effort=effort,
+                    on_status=lambda status: self.ui.write_line(self.ui.dim(f"  {status}")),
                 )
             except KeyboardInterrupt:
                 if streamed_any:
@@ -257,7 +345,8 @@ class Agent:
                         continue
 
                 cp = capture_checkpoint(tc.name, tc.arguments, self.workspace)
-                tool_res = execute_tool(tc.name, tc.arguments, self.workspace)
+                workspace_only = tc.name in READ_ONLY_TOOLS and self._workspace_only()
+                tool_res = execute_tool(tc.name, tc.arguments, self.workspace, workspace_only)
                 if cp is not None and not tool_res.is_error:
                     self.undo_stack.append(cp)
                     if len(self.undo_stack) > 30:
@@ -273,9 +362,9 @@ class Agent:
                     }
                 )
 
-        self.ui.warn(f"Reached max steps ({self.config.max_steps}). Reply to continue.")
+        self.ui.warn(f"Reached max steps ({max_steps}). Reply to continue.")
         if self.config.notify_on_done:
-            self.ui.notify("PocketCode paused", f"Reached max steps ({self.config.max_steps}).")
+            self.ui.notify("PocketCode paused", f"Reached max steps ({max_steps}).")
         return result
 
     def compact(self) -> str:

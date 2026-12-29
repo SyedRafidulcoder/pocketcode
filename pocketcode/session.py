@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import re
+import stat
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -137,6 +140,9 @@ class Session:
     turns: int = 0
     name: str = ""
     workspace: str = ""
+    active_task: str = ""
+    mode: str = ""
+    always_allowed: List[str] = field(default_factory=list)
 
     def record_usage(self, config: Config, input_tokens: int, output_tokens: int) -> Optional[float]:
         self.input_tokens += input_tokens
@@ -162,6 +168,8 @@ class Session:
         self.estimated_cost = 0.0
         self.cost_complete = True
         self.turns = 0
+        self.active_task = ""
+        self.always_allowed.clear()
 
     def save(self, name: Optional[str] = None, directory: Optional[Path] = None) -> Path:
         base = directory or sessions_dir()
@@ -184,10 +192,32 @@ class Session:
             "estimated_cost": self.estimated_cost,
             "cost_complete": self.cost_complete,
             "turns": self.turns,
+            "active_task": self.active_task,
+            "mode": self.mode,
+            "always_allowed": self.always_allowed,
             "todos": self.todos,
             "messages": self.messages,
         }
-        target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=base)
+        tmp = Path(tmp_name)
+        try:
+            try:
+                os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(payload, indent=2) + "\n")
+            tmp.replace(target)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        try:
+            os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
         return target
 
     @classmethod
@@ -201,7 +231,12 @@ class Session:
                 target = raw
             else:
                 raise FileNotFoundError(f"Session '{name}' not found.")
-        data = json.loads(target.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise ValueError(f"Session '{name}' is unreadable or corrupted: {e}") from e
+        if not isinstance(data, dict):
+            raise ValueError(f"Session '{name}' has invalid format.")
         return cls(
             messages=list(data.get("messages") or []),
             todos=list(data.get("todos") or []),
@@ -212,6 +247,9 @@ class Session:
             turns=int(data.get("turns") or 0),
             name=str(data.get("name") or slug),
             workspace=str(data.get("workspace") or ""),
+            active_task=str(data.get("active_task") or ""),
+            mode=str(data.get("mode") or ""),
+            always_allowed=[str(t) for t in (data.get("always_allowed") or [])],
         )
 
 
@@ -237,7 +275,11 @@ def list_sessions(directory: Optional[Path] = None) -> List[Dict[str, Any]]:
     return items
 
 
-def last_session_name(workspace: Optional[Path] = None, directory: Optional[Path] = None) -> Optional[str]:
+def last_session_name(
+    workspace: Optional[Path] = None,
+    directory: Optional[Path] = None,
+    require_workspace_match: bool = False,
+) -> Optional[str]:
     """Return the most recent session name (preferring the current workspace)."""
     items = list_sessions(directory=directory)
     if not items:
@@ -247,4 +289,6 @@ def last_session_name(workspace: Optional[Path] = None, directory: Optional[Path
         for item in items:
             if item.get("workspace") == ws_str:
                 return item["name"]
+        if require_workspace_match:
+            return None
     return items[0]["name"]

@@ -313,6 +313,13 @@ def preview_tool_call(name: str, args: Dict[str, Any], workspace: Path) -> str:
     return ""
 
 
+def _safe_int(value: Any, default: int) -> int:
+    try:
+        return int(value) if value is not None and value != "" else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _tool_read_file(args: Dict[str, Any], workspace: Path) -> ToolResult:
     raw_path = args.get("path")
     if not raw_path:
@@ -322,20 +329,24 @@ def _tool_read_file(args: Dict[str, Any], workspace: Path) -> ToolResult:
         return ToolResult(f"Error: file not found: {_display_path(path, workspace)}", is_error=True)
     if path.is_dir():
         return ToolResult(f"Error: path is a directory: {_display_path(path, workspace)}", is_error=True)
-    if path.stat().st_size > MAX_FILE_BYTES:
-        return ToolResult("Error: file exceeds 2 MB limit; use run_command to inspect slices.", is_error=True)
-
-    raw_bytes = path.read_bytes()
+    try:
+        if path.stat().st_size > MAX_FILE_BYTES:
+            return ToolResult("Error: file exceeds 2 MB limit; use run_command to inspect slices.", is_error=True)
+        raw_bytes = path.read_bytes()
+    except OSError as e:
+        return ToolResult(f"Error reading file: {e}", is_error=True)
     if _is_binary(raw_bytes):
         return ToolResult(f"Error: {path.name} appears to be a binary file.", is_error=True)
 
     lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
     total = len(lines)
-    start = max(1, int(args.get("start_line") or 1))
+    start = max(1, _safe_int(args.get("start_line"), 1))
     default_end = start + 249
-    end = min(total, int(args.get("end_line") or default_end))
+    end = min(total, _safe_int(args.get("end_line"), default_end))
     if start > total and total > 0:
         return ToolResult(f"File has {total} lines (requested start_line {start}).", is_error=True)
+    if end < start and total > 0:
+        return ToolResult(f"Invalid line range: start_line ({start}) > end_line ({end}).", is_error=True)
 
     width = max(len(str(end)), 2)
     numbered = [f"{i:>{width}}|{lines[i - 1]}" for i in range(start, end + 1)]
@@ -355,6 +366,8 @@ def _tool_write_file(args: Dict[str, Any], workspace: Path) -> ToolResult:
         return ToolResult("Error: 'path' is required.", is_error=True)
     content = str(args.get("content", ""))
     path = _resolve_path(str(raw_path), workspace)
+    if path.exists() and path.is_dir():
+        return ToolResult(f"Error: path is a directory: {_display_path(path, workspace)}", is_error=True)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         existed = path.exists()
@@ -408,10 +421,10 @@ def _tool_edit_file(args: Dict[str, Any], workspace: Path) -> ToolResult:
     return ToolResult(f"Edited {rel} ({applied} replacement{'s' if applied != 1 else ''}).", summary=f"{applied} edit")
 
 
-def _tool_list_files(args: Dict[str, Any], workspace: Path) -> ToolResult:
+def _tool_list_files(args: Dict[str, Any], workspace: Path, workspace_only: bool = False) -> ToolResult:
     target = _resolve_path(str(args.get("path") or "."), workspace)
-    max_depth = max(1, min(5, int(args.get("depth") or 2)))
-    limit = max(1, min(500, int(args.get("limit") or 200)))
+    max_depth = max(1, min(5, _safe_int(args.get("depth"), 2)))
+    limit = max(1, min(500, _safe_int(args.get("limit"), 200)))
     if not target.exists():
         return ToolResult(f"Error: directory not found: {_display_path(target, workspace)}", is_error=True)
     if not target.is_dir():
@@ -437,7 +450,7 @@ def _tool_list_files(args: Dict[str, Any], workspace: Path) -> ToolResult:
             rel = _display_path(child, workspace)
             if child.is_dir():
                 entries.append(f"{rel}/")
-                if depth < max_depth:
+                if depth < max_depth and (not workspace_only or _inside(child, workspace)):
                     walk(child, depth + 1)
             else:
                 entries.append(rel)
@@ -451,13 +464,13 @@ def _tool_list_files(args: Dict[str, Any], workspace: Path) -> ToolResult:
     return ToolResult(_truncate(out), summary=f"{len(entries)} entries")
 
 
-def _tool_search_text(args: Dict[str, Any], workspace: Path) -> ToolResult:
+def _tool_search_text(args: Dict[str, Any], workspace: Path, workspace_only: bool = False) -> ToolResult:
     pattern = str(args.get("pattern") or "")
     if not pattern:
         return ToolResult("Error: 'pattern' is required.", is_error=True)
     target = _resolve_path(str(args.get("path") or "."), workspace)
     case_sensitive = bool(args.get("case_sensitive", False))
-    limit = max(1, min(200, int(args.get("limit") or 50)))
+    limit = max(1, min(200, _safe_int(args.get("limit"), 50)))
 
     if not target.exists():
         return ToolResult(f"Error: path not found: {_display_path(target, workspace)}", is_error=True)
@@ -468,7 +481,8 @@ def _tool_search_text(args: Dict[str, Any], workspace: Path) -> ToolResult:
         cmd = [rg, "--line-number", "--no-heading", "--color=never", "--max-count", str(limit)]
         if not case_sensitive:
             cmd.append("--ignore-case")
-        cmd.extend([pattern, str(target)])
+        # "--" stops a model-supplied pattern being parsed as an rg option (e.g. --pre).
+        cmd.extend(["--", pattern, str(target)])
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, cwd=workspace)
             lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
@@ -504,7 +518,9 @@ def _tool_search_text(args: Dict[str, Any], workspace: Path) -> ToolResult:
         for root, dirs, filenames in os.walk(target):
             dirs[:] = sorted(d for d in dirs if d not in IGNORE_DIRS)
             for fn in sorted(filenames):
-                files.append(Path(root) / fn)
+                fpath = Path(root) / fn
+                if not workspace_only or _inside(fpath, workspace):
+                    files.append(fpath)
 
     for fpath in files:
         if len(matches) >= limit:
@@ -539,7 +555,7 @@ def _tool_run_command(args: Dict[str, Any], workspace: Path) -> ToolResult:
     command = str(args.get("command") or "").strip()
     if not command:
         return ToolResult("Error: 'command' is required.", is_error=True)
-    timeout = max(5, min(300, int(args.get("timeout") or 60)))
+    timeout = max(5, min(300, _safe_int(args.get("timeout"), 60)))
 
     # On Termux, $PREFIX/bin/bash or $PREFIX/bin/sh is always preferred over /bin/sh.
     prefix = os.environ.get("PREFIX")
@@ -584,7 +600,18 @@ def _tool_run_command(args: Dict[str, Any], workspace: Path) -> ToolResult:
     )
 
 
-def execute_tool(name: str, args: Dict[str, Any], workspace: Path) -> ToolResult:
+def _inside(path: Path, workspace: Path) -> bool:
+    """True if path, after following symlinks, stays inside the workspace."""
+    try:
+        path.resolve(strict=False).relative_to(workspace.resolve())
+        return True
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
+def execute_tool(
+    name: str, args: Dict[str, Any], workspace: Path, workspace_only: bool = False
+) -> ToolResult:
     if not isinstance(args, dict):
         args = {}
     if "_raw" in args:
@@ -601,4 +628,16 @@ def execute_tool(name: str, args: Dict[str, Any], workspace: Path) -> ToolResult
     fn = handlers.get(name)
     if not fn:
         return ToolResult(f"Error: unknown tool '{name}'", is_error=True)
+    if workspace_only and name in READ_ONLY_TOOLS:
+        target = _resolve_path(str(args.get("path") or "."), workspace)
+        if not _inside(target, workspace):
+            return ToolResult(
+                "Error: reads are limited to the workspace for this session.",
+                is_error=True,
+                summary="outside workspace",
+            )
+        if name == "list_files":
+            return _tool_list_files(args, workspace, workspace_only=True)
+        if name == "search_text":
+            return _tool_search_text(args, workspace, workspace_only=True)
     return fn(args, workspace)

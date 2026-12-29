@@ -55,7 +55,7 @@ PROVIDERS: Dict[str, ProviderPreset] = {
         ),
         env_var="OPENROUTER_API_KEY",
         extra_headers=(
-            ("HTTP-Referer", "https://github.com/pocketcode"),
+            ("HTTP-Referer", "https://github.com/SyedRafidulcoder/pocketcode"),
             ("X-Title", "PocketCode"),
         ),
         free_models=(
@@ -226,17 +226,24 @@ def history_path() -> Path:
     return config_dir() / "input_history"
 
 
+VALID_MODES: Tuple[str, ...] = ("ask", "auto", "yolo", "plan", "task")
+VALID_EFFORTS: Tuple[str, ...] = ("none", "low", "medium", "high", "default")
+
+
 @dataclass
 class Config:
     provider: str = "anthropic"
     model: str = "claude-sonnet-5-6"
     api_keys: Dict[str, str] = field(default_factory=dict)
     base_urls: Dict[str, str] = field(default_factory=dict)
-    mode: str = "ask"  # "ask", "auto", "yolo", "plan"
+    mode: str = "ask"  # "ask", "auto", "yolo", "plan", "task"
     max_tokens: int = 4096
     max_steps: int = 25
     stream: bool = True
     notify_on_done: bool = False  # uses termux-notification if available
+    reasoning_effort: str = "low"  # "none", "low", "medium", "high", "default"
+    persistent: bool = False  # auto-save after each step/turn and auto-resume workspace session
+    request_timeout: int = 60
     temperature: Optional[float] = None
     pricing: Dict[str, List[float]] = field(default_factory=dict)
 
@@ -297,17 +304,28 @@ class Config:
         return None
 
     def save(self, path: Optional[Path] = None) -> Path:
+        import tempfile
+
         target = path or config_path()
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = asdict(self)
-        # Write atomically then restrict permissions since API keys live here.
-        tmp = target.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        # Write atomically with a unique temp file then restrict permissions since API keys live here.
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+        tmp = Path(tmp_name)
         try:
-            os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
-        except OSError:
-            pass
-        tmp.replace(target)
+            try:
+                os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(payload, indent=2) + "\n")
+            tmp.replace(target)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         try:
             os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
         except OSError:
@@ -329,7 +347,7 @@ def load_config(path: Optional[Path] = None) -> Config:
                 if isinstance(data.get("base_urls"), dict):
                     cfg.base_urls = {str(k).lower(): str(v) for k, v in data["base_urls"].items() if v}
                 mode = str(data.get("mode", cfg.mode)).lower()
-                if mode in {"ask", "auto", "yolo", "plan"}:
+                if mode in VALID_MODES:
                     cfg.mode = mode
                 if isinstance(data.get("max_tokens"), int) and data["max_tokens"] > 0:
                     cfg.max_tokens = data["max_tokens"]
@@ -339,6 +357,13 @@ def load_config(path: Optional[Path] = None) -> Config:
                     cfg.stream = data["stream"]
                 if isinstance(data.get("notify_on_done"), bool):
                     cfg.notify_on_done = data["notify_on_done"]
+                effort = str(data.get("reasoning_effort", cfg.reasoning_effort)).lower()
+                if effort in VALID_EFFORTS:
+                    cfg.reasoning_effort = effort
+                if isinstance(data.get("persistent"), bool):
+                    cfg.persistent = data["persistent"]
+                if isinstance(data.get("request_timeout"), int) and data["request_timeout"] > 0:
+                    cfg.request_timeout = data["request_timeout"]
                 if isinstance(data.get("temperature"), (int, float)):
                     cfg.temperature = float(data["temperature"])
                 if isinstance(data.get("pricing"), dict):
@@ -362,5 +387,9 @@ def load_config(path: Optional[Path] = None) -> Config:
                 cfg.model = PROVIDERS[p].default_model
     if os.environ.get("POCKETCODE_MODEL"):
         cfg.model = os.environ["POCKETCODE_MODEL"].strip()
+    if os.environ.get("POCKETCODE_REASONING_EFFORT"):
+        eff = os.environ["POCKETCODE_REASONING_EFFORT"].strip().lower()
+        if eff in VALID_EFFORTS:
+            cfg.reasoning_effort = eff
 
     return cfg

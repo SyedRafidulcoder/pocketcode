@@ -8,13 +8,16 @@ import os
 import stat
 import subprocess
 import sys
+import shutil
 import tempfile
+from unittest import mock
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+from pocketcode import __version__
 from pocketcode.agent import Agent
 from pocketcode.cli import main as cli_main
 from pocketcode.config import Config, load_config
@@ -22,6 +25,8 @@ from pocketcode.providers import ModelResponse, ProviderError, ToolCall, Usage, 
 from pocketcode.session import Session, find_project_instructions, list_sessions
 from pocketcode.tools import execute_tool, preview_tool_call, summarize_tool_call
 from pocketcode.ui import UI
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class TestConfig(unittest.TestCase):
@@ -408,7 +413,7 @@ class TestStreamingProvidersAndAgent(unittest.TestCase):
                         "--json",
                         "say hello",
                     ],
-                    cwd="/home/antigravity/pocketcode",
+                    cwd=str(REPO_ROOT),
                     env=env,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
@@ -490,7 +495,7 @@ class TestStreamingProvidersAndAgent(unittest.TestCase):
                 env.pop(k, None)
             proc = subprocess.run(
                 [sys.executable, "-m", "pocketcode", "-p", "anthropic", "--json", "hello"],
-                cwd="/home/antigravity/pocketcode",
+                cwd=str(REPO_ROOT),
                 env=env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -506,7 +511,7 @@ class TestStreamingProvidersAndAgent(unittest.TestCase):
             buf = io.StringIO()
             ui = UI(color=False, stream=buf)
             with mock.patch.object(ui, "width", return_value=cols):
-                ui.banner("0.1.0", termux=True)
+                ui.banner(__version__, termux=True)
             lines = [ln for ln in buf.getvalue().splitlines() if ln]
             self.assertTrue(len(lines) >= 5)
             for ln in lines:
@@ -793,6 +798,270 @@ class TestWrappers(unittest.TestCase):
                 ["opencode", "run", "explain this file"],
                 cwd=ws.resolve(),
             )
+
+
+class TestSearchOptionInjection(unittest.TestCase):
+    def test_pattern_is_not_parsed_as_rg_option(self):
+        import shutil
+        import subprocess
+        import sys
+
+        if not shutil.which("rg"):
+            self.skipTest("ripgrep not installed")
+        with tempfile.TemporaryDirectory() as d:
+            proof = Path(d) / "PROOF"
+            (Path(d) / "a.txt").write_text(f"touch '{proof}'\n", encoding="utf-8")
+            code = (
+                "from pathlib import Path; from pocketcode.tools import execute_tool; "
+                f"execute_tool('search_text', {{'pattern': '--pre=sh'}}, Path({d!r}))"
+            )
+            subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=str(Path(__file__).resolve().parents[1]),
+                stdin=subprocess.DEVNULL,
+                check=True,
+            )
+            self.assertFalse(proof.exists())
+
+
+class TestReadScope(unittest.TestCase):
+    def test_workspace_only_blocks_outside_reads_and_symlinks(self):
+        from pocketcode.tools import execute_tool
+
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as out:
+            secret = Path(out) / "secret.txt"
+            secret.write_text("TOPSECRET", encoding="utf-8")
+            (Path(ws) / "link").symlink_to(out)
+            (Path(ws) / "file_link").symlink_to(secret)
+            for path in (str(secret), "link/secret.txt", "file_link"):
+                res = execute_tool("read_file", {"path": path}, Path(ws), True)
+                self.assertTrue(res.is_error)
+            listed = execute_tool("list_files", {"depth": 3}, Path(ws), True)
+            self.assertNotIn("secret.txt", listed.content)
+            for rg in (None, shutil.which("rg")):
+                with mock.patch("shutil.which", return_value=rg):
+                    found = execute_tool("search_text", {"pattern": "TOPSEC"}, Path(ws), True)
+                self.assertNotIn("TOPSECRET", found.content)
+            self.assertFalse(execute_tool("read_file", {"path": str(secret)}, Path(ws)).is_error)
+
+
+class TestSpeedTaskAndPersistent(unittest.TestCase):
+    def test_resolve_reasoning_effort_mappings(self):
+        from pocketcode.providers import resolve_reasoning_effort
+
+        self.assertEqual(resolve_reasoning_effort(Config(provider="openrouter", model="z-ai/glm-5.3:free")), "low")
+        self.assertEqual(resolve_reasoning_effort(Config(provider="openrouter", model="z-ai/glm-5.3:free"), "medium"), "medium")
+        self.assertIsNone(resolve_reasoning_effort(Config(provider="openrouter", reasoning_effort="default")))
+        self.assertEqual(resolve_reasoning_effort(Config(provider="openai", model="gpt-6.2-sol", reasoning_effort="none")), "low")
+        self.assertEqual(resolve_reasoning_effort(Config(provider="gemini", model="gemini-4-hydrogen", reasoning_effort="none")), "low")
+        self.assertEqual(resolve_reasoning_effort(Config(provider="groq", model="qwen/qwen3.8-27b", reasoning_effort="low")), "none")
+        self.assertEqual(resolve_reasoning_effort(Config(provider="groq", model="openai/gpt-oss-120b", reasoning_effort="none")), "low")
+        self.assertIsNone(resolve_reasoning_effort(Config(provider="ollama", model="qwen3.5:9b")))
+
+    def test_openai_reasoning_retry_and_thinking_status(self):
+        captured_bodies = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length))
+                captured_bodies.append(body)
+                if "reasoning_effort" in body:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": {"message": "Unsupported parameter: reasoning_effort"}}).encode())
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                frames = [
+                    {"choices": [{"delta": {"reasoning_content": "hmm"}, "finish_reason": None}]},
+                    {"choices": [{"delta": {"content": "Quick reply"}, "finish_reason": "stop"}]},
+                ]
+                for fr in frames:
+                    self.wfile.write(f"data: {json.dumps(fr)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            cfg = Config(
+                provider="openrouter",
+                model="z-ai/glm-5.3:free",
+                api_keys={"openrouter": "sk-or-test"},
+                base_urls={"openrouter": f"http://127.0.0.1:{port}/v1"},
+                reasoning_effort="low",
+            )
+            statuses = []
+            resp = complete(
+                cfg,
+                "sys",
+                [{"role": "user", "content": "hi"}],
+                [],
+                on_status=statuses.append,
+                stream=True,
+            )
+            self.assertEqual(captured_bodies[0]["reasoning_effort"], "low")
+            self.assertNotIn("reasoning_effort", captured_bodies[1])
+            self.assertEqual(statuses, ["thinking..."])
+            self.assertEqual(resp.text, "Quick reply")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_simple_query_fast_path_and_old_tool_trimming(self):
+        from pocketcode.agent import _trim_messages_for_request, is_simple_query
+
+        self.assertTrue(is_simple_query("hi"))
+        self.assertTrue(is_simple_query("what is a python decorator?"))
+        self.assertFalse(is_simple_query("hi, list files"))
+        self.assertFalse(is_simple_query("fix app.py"))
+        self.assertFalse(is_simple_query("explain @src/main.py"))
+
+        # Verify Agent skips tool schemas on simple query and trims old tool output without mutating session
+        seen = {}
+
+        def fake_complete(cfg, sys_prompt, msgs, tools, **kw):
+            seen["sys"] = sys_prompt
+            seen["msgs"] = msgs
+            seen["tools"] = tools
+            seen["effort"] = kw.get("reasoning_effort")
+            return ModelResponse(text="Hello!", usage=Usage(5, 2))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = Session(workspace=tmp)
+            sess.messages.append({"role": "tool", "tool_call_id": "old", "name": "read_file", "content": "x" * 5000})
+            for i in range(6):
+                sess.messages.append({"role": "user", "content": f"m{i}"})
+            agent = Agent(
+                config=Config(mode="ask", stream=False, reasoning_effort="low"),
+                ui=UI(color=False, stream=io.StringIO()),
+                workspace=Path(tmp),
+                session=sess,
+                completion_fn=fake_complete,
+            )
+            res = agent.run_turn("hello")
+            self.assertEqual(seen["tools"], [])
+            self.assertEqual(seen["effort"], "low")
+            self.assertIn("[old tool output trimmed]", seen["msgs"][0]["content"])
+            self.assertEqual(len(sess.messages[0]["content"]), 5000)
+            self.assertGreaterEqual(res.elapsed_s, 0.0)
+
+    def test_task_mode_and_persistent_roundtrip(self):
+        from pocketcode.cli import _handle_slash
+        from pocketcode.session import last_session_name
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "cfg"
+            ws = Path(tmp) / "ws"
+            other_ws = Path(tmp) / "other"
+            ws.mkdir()
+            other_ws.mkdir()
+
+            seen_efforts = []
+
+            def fake_complete(cfg, sys_prompt, msgs, tools, **kw):
+                seen_efforts.append(kw.get("reasoning_effort"))
+                self.assertIn("TASK MODE", sys_prompt)
+                self.assertTrue(tools)
+                if len(seen_efforts) == 1:
+                    return ModelResponse(
+                        tool_calls=[
+                            ToolCall(
+                                id="w1",
+                                name="write_file",
+                                arguments={"path": "done.txt", "content": "ok\n"},
+                            )
+                        ],
+                        usage=Usage(10, 5),
+                    )
+                return ModelResponse(text="Task done.", usage=Usage(12, 4))
+
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_CONFIG_HOME": str(cfg_dir), "OPENROUTER_API_KEY": "sk-or-test"},
+                clear=False,
+            ):
+                cfg = Config(provider="openrouter", model="z-ai/glm-5.3:free", mode="ask", stream=False)
+                out_buf = io.StringIO()
+                agent = Agent(
+                    config=cfg,
+                    ui=UI(color=False, stream=out_buf),
+                    workspace=ws,
+                    completion_fn=fake_complete,
+                )
+
+                # Enable /persistent
+                _handle_slash("/persistent on", agent, agent.ui, [])
+                self.assertTrue(agent.config.persistent)
+
+                # Trigger /task <goal>
+                handled, prompt = _handle_slash("/task create done.txt", agent, agent.ui, [])
+                self.assertTrue(handled)
+                self.assertEqual(prompt, "create done.txt")
+                self.assertEqual(agent.config.mode, "task")
+                self.assertEqual(agent.session.active_task, "create done.txt")
+
+                # Task mode auto-approves write_file and bumps effort from low -> medium
+                res = agent.run_turn(prompt)
+                self.assertEqual(res.text, "Task done.")
+                self.assertEqual((ws / "done.txt").read_text(), "ok\n")
+                self.assertEqual(seen_efforts, ["medium", "medium"])
+
+                # Session was persisted with active_task and mode
+                latest_ws = last_session_name(workspace=ws, require_workspace_match=True)
+                self.assertIsNotNone(latest_ws)
+                self.assertIsNone(last_session_name(workspace=other_ws, require_workspace_match=True))
+
+                loaded = Session.load(latest_ws)
+                self.assertEqual(loaded.mode, "task")
+                self.assertEqual(loaded.active_task, "create done.txt")
+                self.assertTrue(loaded.messages)
+
+                # /effort command updates and saves reasoning_effort
+                _handle_slash("/effort high", agent, agent.ui, [])
+                self.assertEqual(agent.config.reasoning_effort, "high")
+                self.assertEqual(load_config().reasoning_effort, "high")
+                self.assertTrue(load_config().persistent)
+
+                # /task off restores previous mode and clears active_task
+                _handle_slash("/task off", agent, agent.ui, [])
+                self.assertEqual(agent.config.mode, "ask")
+                self.assertEqual(agent.session.active_task, "")
+
+    def test_production_hardening_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            sdir = Path(tmp) / "sessions"
+            ws.mkdir()
+            (ws / "sample.txt").write_text("a\nb\nc\n")
+
+            # Session file saved with 0600 permissions
+            s = Session(workspace=str(ws), messages=[{"role": "user", "content": "hi"}])
+            saved = s.save("sec", directory=sdir)
+            self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+
+            # Corrupt session raises ValueError cleanly instead of raw JSONDecodeError
+            bad_sess = sdir / "corrupt.json"
+            bad_sess.write_text("{not valid json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                Session.load("corrupt", directory=sdir)
+
+            # Invalid numeric tool args do not crash the agent loop
+            r_bad = execute_tool("read_file", {"path": "sample.txt", "start_line": "x", "end_line": "y"}, ws)
+            self.assertFalse(r_bad.is_error)
+            r_inv = execute_tool("read_file", {"path": "sample.txt", "start_line": 3, "end_line": 1}, ws)
+            self.assertTrue(r_inv.is_error)
+            self.assertFalse(execute_tool("list_files", {"path": ".", "depth": "bad", "limit": "bad"}, ws).is_error)
+            self.assertFalse(execute_tool("search_text", {"pattern": "a", "limit": "bad"}, ws).is_error)
+            self.assertFalse(execute_tool("run_command", {"command": "echo ok", "timeout": "bad"}, ws).is_error)
 
 
 if __name__ == "__main__":
