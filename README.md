@@ -33,14 +33,14 @@ pip install --no-build-isolation -e .
 ## Quick Start
 
 ```sh
-# 1. Interactive setup (hidden API key input, saved chmod 600 to ~/.config/pocketcode/config.json)
-pc setup
-
-# 2. Start interactive coding session in any repo
+# 1. Start right away (no API key needed for local commands!)
 cd ~/my-project
 pc
 
-# 3. One-shot & piped commands
+# 2. Whenever you want AI chat, add a key inside pc with /key or /setup:
+pc setup
+
+# 3. One-shot & piped commands (requires API key, or local Ollama)
 pc "explain this codebase"
 git diff | pc "review this diff for bugs"
 pc -y "add unit tests for utils.py and run pytest"
@@ -74,15 +74,20 @@ Switch anytime with `/mode plan`, `/mode ask`, `/mode auto`, or `/mode yolo`.
 | Command | Action |
 |---|---|
 | `/help` | Show commands |
+| `/setup` | Open interactive provider & API key setup |
+| `/key [id]` | Update API key securely |
 | `/model [name]` | View or switch model |
 | `/provider [id]` | Switch provider preset |
-| `/key [id]` | Update API key securely |
 | `/mode [m]` | Switch permission mode |
-| `/add <file>` | Attach file contents to next prompt |
+| `/ls [path]` | List workspace files *(no API key needed)* |
+| `/read <file> [a-b]` | Read file with line numbers *(no API key needed)* |
+| `/grep <pat> [path]` | Search text in workspace *(no API key needed)* |
+| `/run <command>` | Run shell command *(no API key needed)* |
+| `/add <file>` | Attach file contents to next AI prompt |
 | `/diff` | Show `git status -s` and `git diff --stat` |
 | `/status` | Show provider, model, key source, tokens |
 | `/cost` | Detailed token & estimated cost breakdown |
-| `/compact` | Summarize history to reduce token usage |
+| `/compact` | Summarize history *(requires API key)* |
 | `/save [name]` | Save current session |
 | `/load <name>` | Resume a saved session |
 | `/sessions` | List saved sessions |

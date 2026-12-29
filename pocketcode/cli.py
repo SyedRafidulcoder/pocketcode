@@ -6,6 +6,7 @@ import argparse
 import getpass
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -23,6 +24,7 @@ from .config import (
 )
 from .providers import ProviderError
 from .session import Session, list_sessions
+from .tools import execute_tool
 from .ui import UI
 
 try:
@@ -85,18 +87,36 @@ def _format_cost(session: Session) -> str:
     return f"${session.estimated_cost:.4f}{approx}"
 
 
+def _has_ai_key(config: Config) -> bool:
+    preset = config.preset()
+    return (not preset.requires_key) or bool(config.resolve_api_key())
+
+
+def _missing_key_message(config: Config, feature: str = "AI chat") -> str:
+    preset = config.preset()
+    return (
+        f"API key required for {feature} ({config.provider}). "
+        f"Run `/key` (or `/setup`), or set {preset.env_var}."
+    )
+
+
 def _help_text(ui: UI) -> str:
     cmds = [
         ("/help", "Show this help"),
+        ("/setup", "Open provider & API key setup"),
+        ("/key [id]", "Set or update API key"),
         ("/model [name]", "Show or switch model"),
-        ("/provider [id]", "Switch provider (saves? optional)"),
-        ("/key [id]", "Update API key for provider"),
+        ("/provider [id]", "Switch provider"),
         ("/mode [m]", "ask | auto | yolo | plan"),
-        ("/add <file>", "Attach file content to next prompt"),
+        ("/ls [path]", "List workspace files (offline)"),
+        ("/read <f> [a-b]", "Read file with line numbers"),
+        ("/grep <pat> [p]", "Search text in workspace"),
+        ("/run <cmd>", "Run shell command (offline)"),
+        ("/add <file>", "Attach file to next AI prompt"),
         ("/diff", "Show git status & short diff"),
         ("/status", "Provider, model, mode, tokens"),
         ("/cost", "Token & estimated cost details"),
-        ("/compact", "Summarize history to save tokens"),
+        ("/compact", "Summarize history (needs API key)"),
         ("/save [name]", "Save conversation session"),
         ("/load <name>", "Resume a saved session"),
         ("/sessions", "List saved sessions"),
@@ -365,7 +385,72 @@ def _handle_slash(
         agent.config.save()
         ui.success(f"Notifications {'ON' if agent.config.notify_on_done else 'OFF'}")
         return True, None
+    if cmd == "/setup":
+        run_setup_wizard(agent.config, ui)
+        return True, None
+    if cmd == "/ls":
+        res = execute_tool("list_files", {"path": arg or ".", "depth": 2}, agent.workspace)
+        if res.is_error:
+            ui.error(res.content)
+        else:
+            ui.write_line(res.content)
+        return True, None
+    if cmd == "/read":
+        if not arg:
+            ui.error("Usage: /read <file> [start-end]")
+            return True, None
+        try:
+            toks = shlex.split(arg)
+        except ValueError:
+            toks = arg.split(None, 1)
+        tool_args: dict = {"path": toks[0]}
+        if len(toks) > 1:
+            rng = toks[1]
+            if "-" in rng:
+                s_part, e_part = rng.split("-", 1)
+                if s_part.isdigit():
+                    tool_args["start_line"] = int(s_part)
+                if e_part.isdigit():
+                    tool_args["end_line"] = int(e_part)
+            elif rng.isdigit():
+                tool_args["start_line"] = int(rng)
+        res = execute_tool("read_file", tool_args, agent.workspace)
+        if res.is_error:
+            ui.error(res.content)
+        else:
+            ui.write_line(res.content)
+        return True, None
+    if cmd == "/grep":
+        if not arg:
+            ui.error("Usage: /grep <pattern> [path]")
+            return True, None
+        try:
+            toks = shlex.split(arg)
+        except ValueError:
+            toks = arg.split(None, 1)
+        g_args = {"pattern": toks[0]}
+        if len(toks) > 1:
+            g_args["path"] = toks[1]
+        res = execute_tool("search_text", g_args, agent.workspace)
+        if res.is_error:
+            ui.error(res.content)
+        else:
+            ui.write_line(res.content)
+        return True, None
+    if cmd == "/run":
+        if not arg:
+            ui.error("Usage: /run <command>")
+            return True, None
+        res = execute_tool("run_command", {"command": arg}, agent.workspace)
+        if res.is_error:
+            ui.error(res.content)
+        else:
+            ui.write_line(res.content)
+        return True, None
     if cmd == "/compact":
+        if not _has_ai_key(agent.config):
+            ui.warn(_missing_key_message(agent.config, "/compact"))
+            return True, None
         try:
             msg = agent.compact()
             ui.success(msg)
@@ -553,11 +638,24 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # One-shot mode
     if one_shot_prompt:
-        if config.preset().requires_key and not config.resolve_api_key():
-            ui.error(
-                f"No API key configured for '{config.provider}'. "
-                f"Run `pc setup` or set {config.preset().env_var}."
-            )
+        if not _has_ai_key(config):
+            err_msg = _missing_key_message(config, "AI chat")
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "text": "",
+                            "steps": 0,
+                            "interrupted": False,
+                            "error": err_msg,
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "estimated_cost": 0.0,
+                        }
+                    )
+                )
+            else:
+                ui.error(err_msg)
             return 1
 
         if args.json:
@@ -602,12 +700,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         return 130 if res.interrupted else 0
 
-    # Interactive REPL mode
-    if config.preset().requires_key and not config.resolve_api_key():
-        ui.warn("No API key found yet. Launching quick setup...")
-        if not run_setup_wizard(config, ui):
-            return 1
-
+    # Interactive REPL mode (works without an API key; AI prompts ask for one when used)
     _setup_readline()
     agent = Agent(config=config, ui=ui, workspace=workspace, session=session, non_interactive=False)
 
@@ -618,6 +711,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         mode=config.mode,
         cwd_label=_short_cwd(workspace),
         termux=is_termux(),
+        has_key=_has_ai_key(config),
     )
     if args.resume:
         ui.info(f"Resumed session '{session.name}' ({len(session.messages)} msgs)")
@@ -647,6 +741,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if follow_up is None:
                     continue
                 user_line = follow_up
+
+            if not _has_ai_key(agent.config):
+                ui.warn(_missing_key_message(agent.config, "AI chat"))
+                ui.write_line()
+                continue
 
             if pending_attachments:
                 user_line = "\n\n".join(pending_attachments) + "\n\n" + user_line

@@ -390,6 +390,71 @@ class TestStreamingProvidersAndAgent(unittest.TestCase):
                 rc_err = cli_main(["-p", "anthropic", "hello"])
                 self.assertEqual(rc_err, 1)
 
+    def test_keyless_repl_local_commands_and_ai_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "proj"
+            ws.mkdir()
+            (ws / "demo.py").write_text("line1 = 1\nline2 = 'needle'\n")
+            cfg_dir = Path(tmp) / "cfg"
+            inputs = iter([
+                "/ls",
+                "/read demo.py 1-2",
+                "/grep needle",
+                "/run echo offline_ok",
+                "/add demo.py",
+                "/compact",
+                "explain demo.py",
+                "/exit",
+            ])
+            stdout_buf = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_CONFIG_HOME": str(cfg_dir),
+                    "ANTHROPIC_API_KEY": "",
+                    "OPENAI_API_KEY": "",
+                    "OPENROUTER_API_KEY": "",
+                    "GEMINI_API_KEY": "",
+                    "DEEPSEEK_API_KEY": "",
+                    "GROQ_API_KEY": "",
+                    "POCKETCODE_API_KEY": "",
+                },
+                clear=False,
+            ), mock.patch("builtins.input", side_effect=lambda *_: next(inputs)), mock.patch.object(
+                sys, "stdout", stdout_buf
+            ), mock.patch.object(sys, "stdin", io.StringIO("")):
+                rc = cli_main(["-d", str(ws), "--no-color"])
+
+            self.assertEqual(rc, 0)
+            out = stdout_buf.getvalue()
+            self.assertIn("no key", out)
+            self.assertIn("demo.py", out)
+            self.assertIn("2|line2 = 'needle'", out)
+            self.assertIn("demo.py:2:", out)
+            self.assertIn("offline_ok", out)
+            self.assertIn("API key required for /compact", out)
+            self.assertIn("API key required for AI chat", out)
+            self.assertIn("/key", out)
+
+    def test_cli_json_missing_key_returns_json_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["XDG_CONFIG_HOME"] = tmp
+            for k in ("ANTHROPIC_API_KEY", "POCKETCODE_API_KEY"):
+                env.pop(k, None)
+            proc = subprocess.run(
+                [sys.executable, "-m", "pocketcode", "-p", "anthropic", "--json", "hello"],
+                cwd="/home/antigravity/pocketcode",
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self.assertIn("API key required", payload["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

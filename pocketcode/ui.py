@@ -88,17 +88,26 @@ class UI:
         mode: str,
         cwd_label: str,
         termux: bool,
+        has_key: bool = True,
     ) -> None:
         w = self.width()
         tag = " [termux]" if termux else ""
         title = self.bold(self.cyan("PocketCode")) + self.dim(f" v{version}{tag}")
         self.write_line(title)
         meta = f"{provider}/{model} · mode:{mode}"
+        if not has_key:
+            meta += " · no key"
         if len(meta) > w:
-            meta = f"{model} · {mode}"
+            meta = f"{model} · {mode}" + ("" if has_key else " · no key")
         self.write_line(self.dim(meta))
         self.write_line(self.dim(f"dir: {cwd_label}"))
-        self.write_line(self.dim("Type /help for commands, Ctrl+D to quit."))
+        if not has_key:
+            self.write_line(
+                self.yellow("no key: ")
+                + self.dim("local commands work now; run /key or /setup for AI chat.")
+            )
+        else:
+            self.write_line(self.dim("Type /help for commands, Ctrl+D to quit."))
         self.rule()
 
     def tool_start(self, summary: str, is_write: bool = False, is_exec: bool = False) -> None:
