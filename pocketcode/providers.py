@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import urllib.error
 import urllib.request
@@ -70,6 +71,14 @@ class ModelResponse:
     stop_reason: str = ""
     usage: Usage = field(default_factory=Usage)
     reasoning: str = ""
+    # Anthropic thinking blocks, which must be sent back unchanged during a tool loop.
+    thinking_blocks: List[Dict[str, Any]] = field(default_factory=list)
+
+
+def _anthropic_thinking(model: str) -> bool:
+    """True for models that accept adaptive thinking (Claude 4.6 and newer)."""
+    m = re.search(r"(?:opus|sonnet|haiku|fable|mythos)-(\d+)(?:[-.](\d{1,2})(?!\d))?", model.lower())
+    return bool(m) and (int(m.group(1)), int(m.group(2) or 0)) >= (4, 6)
 
 
 def _extract_error_message(body: str, status: int) -> str:
@@ -129,7 +138,9 @@ def _safe_json_loads(raw: str) -> Dict[str, Any]:
         return {"_raw": raw}
 
 
-def _to_anthropic_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _to_anthropic_messages(messages: List[Dict[str, Any]], model: str = "") -> List[Dict[str, Any]]:
+    # Thinking is replayed only within the current tool loop, and only to the model that wrote it.
+    loop_start = max((n for n, m in enumerate(messages) if m.get("role") == "user"), default=0)
     out: List[Dict[str, Any]] = []
     i = 0
     while i < len(messages):
@@ -142,6 +153,8 @@ def _to_anthropic_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any
         elif role == "assistant":
             blocks: List[Dict[str, Any]] = []
             text = msg.get("content") or ""
+            if i > loop_start and model and msg.get("model") == model:
+                blocks.extend(msg.get("thinking_blocks") or [])
             if text:
                 blocks.append({"type": "text", "text": text})
             for tc in msg.get("tool_calls") or []:
@@ -249,6 +262,8 @@ def _call_anthropic(
     tools: List[Dict[str, Any]],
     on_text_delta: Optional[Callable[[str], None]] = None,
     stream: bool = True,
+    reasoning_effort: Optional[str] = None,
+    on_thinking_delta: Optional[Callable[[str, bool], None]] = None,
 ) -> ModelResponse:
     api_key = config.resolve_api_key()
     if not api_key:
@@ -262,14 +277,19 @@ def _call_anthropic(
     payload: Dict[str, Any] = {
         "model": config.model,
         "max_tokens": config.max_tokens,
-        "messages": _to_anthropic_messages(messages),
+        "messages": _to_anthropic_messages(messages, config.model),
         "stream": stream,
     }
     if system_prompt:
         payload["system"] = system_prompt
     if tools:
         payload["tools"] = _to_anthropic_tools(tools)
-    if config.temperature is not None:
+    effort = (config.reasoning_effort if reasoning_effort is None else reasoning_effort).lower()
+    if effort in ("low", "medium", "high") and _anthropic_thinking(config.model):
+        payload["thinking"] = {"type": "adaptive", "display": "summarized"}
+        payload["output_config"] = {"effort": effort}
+        payload["max_tokens"] = max(config.max_tokens, 16000)  # thinking counts toward the limit
+    elif config.temperature is not None:
         payload["temperature"] = config.temperature
 
     headers = {
@@ -282,43 +302,59 @@ def _call_anthropic(
     for k, v in config.preset().extra_headers:
         headers[k] = v
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-
     timeout = config.request_timeout if getattr(config, "request_timeout", 0) > 0 else DEFAULT_TIMEOUT
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if not stream:
-                data = json.loads(resp.read().decode("utf-8"))
-                return _parse_anthropic_json(data, on_text_delta)
-            return _parse_anthropic_stream(resp, on_text_delta)
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        raise ProviderError(_extract_error_message(body, e.code), status=e.code) from e
-    except (TimeoutError, socket.timeout) as e:
-        raise ProviderError(
-            f"Request timed out after {timeout}s. Try a faster model or check network."
-        ) from e
-    except urllib.error.URLError as e:
-        if isinstance(e.reason, (TimeoutError, socket.timeout)):
+
+    for attempt in range(2):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if not stream:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    return _parse_anthropic_json(data, on_text_delta, on_thinking_delta)
+                return _parse_anthropic_stream(resp, on_text_delta, on_thinking_delta)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")
+            # A proxy or older model may reject thinking: retry once without it.
+            if attempt == 0 and e.code == 400 and any(k in body.lower() for k in ("thinking", "output_config", "effort")):
+                payload.pop("thinking", None)
+                payload.pop("output_config", None)
+                payload["max_tokens"] = config.max_tokens
+                payload["messages"] = _to_anthropic_messages(messages)
+                continue
+            raise ProviderError(_extract_error_message(body, e.code), status=e.code) from e
+        except (TimeoutError, socket.timeout) as e:
             raise ProviderError(
                 f"Request timed out after {timeout}s. Try a faster model or check network."
             ) from e
-        raise ProviderError(f"Network error: {e.reason}") from e
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, (TimeoutError, socket.timeout)):
+                raise ProviderError(
+                    f"Request timed out after {timeout}s. Try a faster model or check network."
+                ) from e
+            raise ProviderError(f"Network error: {e.reason}") from e
+    raise ProviderError("Request failed after compatibility retries.")
 
 
 def _parse_anthropic_json(
-    data: Dict[str, Any], on_text_delta: Optional[Callable[[str], None]]
+    data: Dict[str, Any],
+    on_text_delta: Optional[Callable[[str], None]],
+    on_thinking_delta: Optional[Callable[[str, bool], None]] = None,
 ) -> ModelResponse:
     texts: List[str] = []
+    thinking: List[Dict[str, Any]] = []
     tool_calls: List[ToolCall] = []
     for block in data.get("content") or []:
         btype = block.get("type")
-        if btype == "text":
+        if btype in ("thinking", "redacted_thinking"):
+            thinking.append(block)
+            if block.get("thinking") and on_thinking_delta:
+                on_thinking_delta(str(block["thinking"]), True)
+        elif btype == "text":
             t = str(block.get("text", ""))
             texts.append(t)
             if t and on_text_delta:
@@ -333,6 +369,8 @@ def _parse_anthropic_json(
             )
     usage_raw = data.get("usage") or {}
     return ModelResponse(
+        thinking_blocks=thinking,
+        reasoning="\n\n".join(str(b.get("thinking")) for b in thinking if b.get("thinking")),
         text="".join(texts),
         tool_calls=tool_calls,
         stop_reason=str(data.get("stop_reason") or ""),
@@ -344,7 +382,9 @@ def _parse_anthropic_json(
 
 
 def _parse_anthropic_stream(
-    resp, on_text_delta: Optional[Callable[[str], None]]
+    resp,
+    on_text_delta: Optional[Callable[[str], None]],
+    on_thinking_delta: Optional[Callable[[str, bool], None]] = None,
 ) -> ModelResponse:
     text_parts: List[str] = []
     blocks: Dict[int, Dict[str, Any]] = {}
@@ -378,6 +418,10 @@ def _parse_anthropic_stream(
                     "input_json": "",
                     "initial_input": cb.get("input") if isinstance(cb.get("input"), dict) else {},
                 }
+            elif cb.get("type") == "thinking":
+                blocks[idx] = {"type": "thinking", "thinking": "", "signature": "", "fresh": True}
+            elif cb.get("type") == "redacted_thinking":
+                blocks[idx] = {"type": "redacted_thinking", "data": cb.get("data", "")}
             else:
                 blocks[idx] = {"type": "text"}
         elif etype == "content_block_delta":
@@ -390,6 +434,16 @@ def _parse_anthropic_stream(
                     text_parts.append(chunk)
                     if on_text_delta:
                         on_text_delta(chunk)
+            elif dtype in ("thinking_delta", "signature_delta"):
+                b = blocks.get(idx)
+                if b and b["type"] == "thinking":
+                    if dtype == "signature_delta":
+                        b["signature"] += str(delta.get("signature", ""))
+                    elif delta.get("thinking"):
+                        b["thinking"] += str(delta["thinking"])
+                        if on_thinking_delta:
+                            on_thinking_delta(str(delta["thinking"]), b["fresh"])
+                        b["fresh"] = False
             elif dtype == "input_json_delta":
                 if idx in blocks:
                     blocks[idx]["input_json"] += str(delta.get("partial_json", ""))
@@ -411,7 +465,14 @@ def _parse_anthropic_stream(
             args = _safe_json_loads(raw_json) if raw_json.strip() else b.get("initial_input", {})
             tool_calls.append(ToolCall(id=b["id"], name=b["name"], arguments=args))
 
+    thinking = [
+        {k: v for k, v in blocks[i].items() if k != "fresh"}
+        for i in sorted(blocks)
+        if blocks[i]["type"] in ("thinking", "redacted_thinking")
+    ]
     return ModelResponse(
+        thinking_blocks=thinking,
+        reasoning="\n\n".join(b["thinking"] for b in thinking if b.get("thinking")),
         text="".join(text_parts),
         tool_calls=tool_calls,
         stop_reason=stop_reason,
@@ -428,6 +489,7 @@ def _call_openai(
     stream: bool = True,
     reasoning_effort: Optional[str] = None,
     on_status: Optional[Callable[[str], None]] = None,
+    on_thinking_delta: Optional[Callable[[str, bool], None]] = None,
 ) -> ModelResponse:
     preset = config.preset()
     api_key = config.resolve_api_key()
@@ -479,7 +541,9 @@ def _call_openai(
             if not stream:
                 data = json.loads(resp.read().decode("utf-8"))
                 return _parse_openai_json(data, on_text_delta)
-            return _parse_openai_stream(resp, on_text_delta, on_status=on_status)
+            return _parse_openai_stream(
+                resp, on_text_delta, on_status=on_status, on_thinking_delta=on_thinking_delta
+            )
 
     for _attempt in range(3):
         try:
@@ -551,6 +615,7 @@ def _parse_openai_stream(
     resp,
     on_text_delta: Optional[Callable[[str], None]],
     on_status: Optional[Callable[[str], None]] = None,
+    on_thinking_delta: Optional[Callable[[str, bool], None]] = None,
 ) -> ModelResponse:
     text_parts: List[str] = []
     tc_acc: Dict[int, Dict[str, str]] = {}
@@ -596,7 +661,9 @@ def _parse_openai_stream(
                 on_status("thinking...")
 
         thought = delta.get("reasoning") or delta.get("reasoning_content")
-        if isinstance(thought, str):
+        if isinstance(thought, str) and thought:
+            if on_thinking_delta:
+                on_thinking_delta(thought, not think_parts)
             think_parts.append(thought)
 
         content = delta.get("content")
@@ -646,12 +713,16 @@ def complete(
     stream: Optional[bool] = None,
     reasoning_effort: Optional[str] = None,
     on_status: Optional[Callable[[str], None]] = None,
+    on_thinking_delta: Optional[Callable[[str, bool], None]] = None,
 ) -> ModelResponse:
     """Send a completion request using the active provider's protocol."""
     use_stream = config.stream if stream is None else stream
     protocol = config.preset().protocol
     if protocol == "anthropic":
-        return _call_anthropic(config, system_prompt, messages, tools, on_text_delta, use_stream)
+        return _call_anthropic(
+            config, system_prompt, messages, tools, on_text_delta, use_stream,
+            reasoning_effort=reasoning_effort, on_thinking_delta=on_thinking_delta,
+        )
     return _call_openai(
         config,
         system_prompt,
@@ -661,4 +732,5 @@ def complete(
         use_stream,
         reasoning_effort=reasoning_effort,
         on_status=on_status,
+        on_thinking_delta=on_thinking_delta,
     )

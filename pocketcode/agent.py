@@ -224,6 +224,17 @@ class Agent:
                 if not streamed_any:
                     streamed_any = True
                 self.ui.write(chunk)
+                partial.append(chunk)
+
+            partial: List[str] = []
+            thought_streamed = False
+
+            def on_thinking(chunk: str, fresh: bool) -> None:
+                nonlocal thought_streamed
+                thought_streamed = True
+                self.ui.thought_delta(chunk, fresh)
+
+            extra = {"on_thinking_delta": on_thinking} if hasattr(self.ui, "thought_delta") else {}
 
             try:
                 response = self._complete(
@@ -235,11 +246,14 @@ class Agent:
                     stream=self.config.stream,
                     reasoning_effort=effort,
                     on_status=lambda status: self.ui.write_line(self.ui.dim(f"  {status}")),
+                    **extra,
                 )
             except KeyboardInterrupt:
                 if streamed_any:
                     self.ui.write_line()
                 self.ui.warn("Interrupted.")
+                if partial:
+                    self.session.messages.append({"role": "assistant", "content": "".join(partial)})
                 result.interrupted = True
                 return result
             except ProviderError as e:
@@ -259,10 +273,15 @@ class Agent:
                 response.usage.output_tokens,
             )
 
-            if response.reasoning and hasattr(self.ui, "thought"):
+            if response.reasoning and not thought_streamed and hasattr(self.ui, "thought"):
                 self.ui.thought(response.reasoning)
 
             assistant_msg: Dict = {"role": "assistant", "content": response.text}
+            if response.reasoning:
+                assistant_msg["reasoning"] = response.reasoning[:8000]
+            if response.thinking_blocks:
+                assistant_msg["thinking_blocks"] = response.thinking_blocks
+                assistant_msg["model"] = self.config.model
             if response.tool_calls:
                 assistant_msg["tool_calls"] = [
                     {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
@@ -278,6 +297,19 @@ class Agent:
 
             # Execute requested tools in order.
             for tc in response.tool_calls:
+                if getattr(self.ui, "stopped", lambda: False)():
+                    # Every tool call needs a result, or the next request is rejected.
+                    self.session.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": "Stopped by the user before this ran.",
+                            "is_error": True,
+                        }
+                    )
+                    result.interrupted = True
+                    continue
                 if tc.name == "manage_todos":
                     raw_items = tc.arguments.get("items") if isinstance(tc.arguments, dict) else []
                     clean_items = []
@@ -382,6 +414,9 @@ class Agent:
                         "is_error": tool_res.is_error,
                     }
                 )
+
+            if result.interrupted:
+                return result
 
         self.ui.warn(f"Reached max steps ({max_steps}). Reply to continue.")
         if self.config.notify_on_done:

@@ -6,7 +6,10 @@ import difflib
 import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -551,6 +554,46 @@ def _tool_search_text(args: Dict[str, Any], workspace: Path, workspace_only: boo
     return ToolResult(_truncate(text), summary=f"{len(matches)} matches")
 
 
+# A caller on another thread can set CANCEL.check to stop a running command.
+CANCEL = threading.local()
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        pass
+
+
+def _run_cancellable(command: str, timeout: int, **kwargs) -> subprocess.CompletedProcess:
+    check = getattr(CANCEL, "check", None)
+    proc = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=os.name == "posix", **kwargs,
+    )
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                out, err = proc.communicate(timeout=0.2)
+                return subprocess.CompletedProcess(command, proc.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                if check and check():
+                    raise KeyboardInterrupt
+                if time.monotonic() > deadline:
+                    raise subprocess.TimeoutExpired(command, timeout)
+    except BaseException:
+        _kill(proc)
+        raise
+
+
 def _tool_run_command(args: Dict[str, Any], workspace: Path) -> ToolResult:
     command = str(args.get("command") or "").strip()
     if not command:
@@ -569,14 +612,13 @@ def _tool_run_command(args: Dict[str, Any], workspace: Path) -> ToolResult:
         executable = "/bin/bash"
 
     try:
-        proc = subprocess.run(
+        proc = _run_cancellable(
             command,
+            timeout,
             shell=True,
             executable=executable,
             cwd=workspace,
-            capture_output=True,
             text=True,
-            timeout=timeout,
             stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired:
