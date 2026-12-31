@@ -1,0 +1,1 @@
+{"name":"PocketCode Cloud","forwardPorts":[8765],"postStartCommand":"sh .devcontainer/start.sh","postAttachCommand":"sh .devcontainer/start.sh"}

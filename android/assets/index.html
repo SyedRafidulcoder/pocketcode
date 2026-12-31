@@ -1,0 +1,292 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--pri:#815510;--onpri:#fff;--pc:#ffddb1;--onpc:#291800;--sec:#fbdebc;--onsec:#271904;--bg:#fff8f4;--c1:#fff1e4;--c2:#f9ecdf;--c3:#f3e6da;--ink:#211a13;--mut:#4f4539;--line:#d3c4b4;--err:#ba1a1a;--ease:cubic-bezier(.05,.7,.1,1)}
+@media(prefers-color-scheme:dark){:root{--pri:#f5bd6f;--onpri:#452b00;--pc:#624000;--onpc:#ffddb1;--sec:#574330;--onsec:#fbdebc;--bg:#18120b;--c1:#201b13;--c2:#251f17;--c3:#2f2921;--ink:#ede0d4;--mut:#d3c4b4;--line:#4f4539;--err:#ffb4ab}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html,body{height:100%;margin:0;overflow:hidden}
+body{display:flex;background:var(--bg);color:var(--ink);font:15px/1.45 sans-serif}
+button,input,textarea{font:inherit;color:inherit;border:0;background:none;outline:0}
+button,aside a{position:relative;overflow:hidden}
+button{display:inline-flex;align-items:center;gap:8px;min-height:40px;padding:8px 16px;border-radius:20px;font-weight:500}
+button:focus-visible{outline:2px solid var(--pri)}small{color:var(--mut);font-weight:400}
+svg{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.rip{position:absolute;width:24px;height:24px;margin:-12px;border-radius:50%;background:currentColor;opacity:.16;pointer-events:none;animation:rip .5s ease-out forwards}
+aside{width:var(--w,300px);flex:none;padding:12px;background:var(--c1);display:flex;flex-direction:column;gap:4px;overflow:auto}
+aside h3{margin:16px 16px 4px;font-size:14px;font-weight:500;color:var(--mut)}
+aside a{flex:none;padding:14px 16px;border-radius:28px;white-space:nowrap;text-overflow:ellipsis}aside a.on{background:var(--sec);color:var(--onsec)}
+#dev{border:1px solid var(--line)}#new{min-height:56px;border-radius:16px;background:var(--pc);color:var(--onpc);margin:4px 0}
+main{flex:1;min-width:0;display:flex;flex-direction:column;padding:12px 16px 16px;gap:8px}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header button:not(#menu),#model,#mode,.sugg button{border:1px solid var(--line);border-radius:8px;min-height:36px;padding:6px 12px}
+#log,.composer{width:100%;max-width:760px;margin:0 auto}#log{flex:1;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.empty{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;text-align:center;animation:pop .35s var(--ease)}
+.empty h1{margin:0;font-size:28px;font-weight:400}.empty p{margin:0;color:var(--mut)}
+.mark{width:64px;height:64px;border-radius:20px;background:var(--pc);color:var(--onpc);display:grid;place-items:center}.mark svg{width:36px;height:36px;stroke-width:2.6}
+.sugg{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
+.u{margin:16px 0 16px auto;width:fit-content;max-width:85%;padding:12px 16px;background:var(--sec);color:var(--onsec);border-radius:20px 20px 4px 20px}
+.tool,.done,.note{font:12px monospace;color:var(--mut);padding:2px 8px}.tool{color:var(--ink)}.empty p.error,.error,.bad{color:var(--err)}
+.ask{border:1px solid var(--line);background:var(--c2);border-radius:12px;padding:16px;margin:12px 0}.ask pre{overflow:auto;max-height:30vh;font-size:12px}
+.go{background:var(--pri);color:var(--onpri)}.tonal{background:var(--sec);color:var(--onsec)}
+.composer{background:var(--c3);border-radius:28px;padding:8px 12px 12px;border:1px solid transparent;transition:border-color .2s}.composer:focus-within{border-color:var(--pri)}
+textarea{display:block;width:100%;resize:none;padding:8px 8px 10px}#att:empty{display:none}
+#plus{width:40px;padding:0;justify-content:center}
+#send{margin-left:auto;width:44px;height:44px;padding:0;justify-content:center;border-radius:50%;background:var(--pri);color:var(--onpri)}#send .b,#send.stop .a{display:none}#send.stop .b{display:block}
+dialog{width:min(640px,100%);max-height:80vh;margin:auto auto 0;padding:0 16px 24px;border:0;border-radius:28px 28px 0 0;background:var(--c1);color:var(--ink);overscroll-behavior:contain}
+dialog[open]{animation:up .35s var(--ease)}dialog.out{animation:down .18s ease-in forwards}dialog::backdrop{background:#0008;animation:fade .25s}
+dialog::before{content:"";display:block;width:32px;height:4px;margin:16px auto;border-radius:2px;background:var(--mut);opacity:.5}
+dialog b{display:block;text-align:center;margin:0 8px 12px;font-size:22px;font-weight:400}
+dialog button{display:block;width:100%;min-height:56px;text-align:left;border-radius:12px;padding:8px 48px 8px 16px}dialog small{display:block}
+dialog .sel{background:var(--sec);color:var(--onsec)}dialog .sel small{color:inherit}dialog .sel::after{content:"✓";position:absolute;right:20px;top:50%;transform:translateY(-50%)}
+dialog input:not([type=range]){width:100%;padding:16px;margin-top:12px;border:1px solid var(--line);border-radius:4px}dialog input:focus:not([type=range]){border-color:var(--pri);box-shadow:0 0 0 1px var(--pri)}
+dialog .go{text-align:center;margin-top:16px;min-height:48px;border-radius:24px;padding:8px 16px}
+.group{margin-top:12px;border-radius:16px;background:var(--c3);overflow:hidden}.scroll{max-height:38vh;overflow:auto}
+dialog .group button{display:grid;grid-template-columns:1fr auto;align-items:center;column-gap:12px;border-radius:0;padding:10px 16px}dialog .group button+button{border-top:1px solid var(--line)}
+.group em{grid-column:2;grid-row:1/span 2;font-style:normal;color:var(--mut)}.group em.on{color:var(--pri)}.hint{margin:8px 16px 0}
+dialog .x{position:absolute;top:32px;right:16px;display:grid;place-items:center;width:40px;min-height:40px;padding:0;border-radius:50%;background:var(--c3)}
+#split{position:relative;width:16px;flex:none;display:flex;align-items:center;justify-content:center;touch-action:none;cursor:col-resize}
+#split::before{content:"";position:absolute;top:0;bottom:0;width:1px;background:var(--line)}
+#split::after{content:"";position:relative;width:4px;height:48px;border-radius:4px;background:var(--mut);transition:.15s}#split.drag::after{width:12px;background:var(--pri)}
+@media(min-width:701px){aside.shut{padding:0;overflow:hidden}}
+dialog.menu{position:fixed;inset:auto auto var(--y) var(--x);margin:0;width:232px;padding:8px;border-radius:16px;background:var(--c3);box-shadow:0 4px 12px #0006;transform-origin:bottom left}
+dialog.menu::before{display:none}dialog.menu::backdrop{background:none}dialog.menu button{display:flex;gap:12px;min-height:48px;padding:8px 12px}
+dialog.menu[open]{animation:pop .22s var(--ease)}dialog.menu.out{animation:unpop .15s forwards}
+@keyframes up{from{transform:translateY(100%)}}@keyframes down{to{transform:translateY(100%)}}@keyframes pop{from{transform:scale(.85);opacity:0}}@keyframes unpop{to{transform:scale(.92);opacity:0}}@keyframes fade{from{opacity:0}}@keyframes rip{to{transform:scale(20);opacity:0}}
+#menu{display:none}@media(max-width:700px){aside{position:fixed;inset:0 auto 0 0;width:min(320px,85%);z-index:2;border-radius:0 16px 16px 0;transform:translateX(-101%);transition:transform .3s var(--ease)}aside.open{transform:none;box-shadow:0 0 0 100vmax #0008}#menu{display:inline-flex}#split{display:none}}
+@media(prefers-reduced-motion:reduce){*{animation-duration:.01s!important;transition:none!important}}
+
+:root{--bg:#070707;--ink:#ececee;--mut:#8e8e93;--line:#303136;--c1:#141416;--c2:#17181d;--c3:#1c1c1f;--sec:#242427;--onsec:#fff;--pri:#8ab4f8;--onpri:#06122b;--pc:#1d2a44;--onpc:#dbe7ff;--err:#ffb4ab;color-scheme:dark}
+@font-face{font-family:GSF;src:url(fonts/gsf.woff2) format("woff2");font-weight:1 1000;font-display:block}
+body{font-family:GSF,Roboto,sans-serif;font-size:16px}
+aside{width:var(--w,min(430px,34vw));background:var(--bg);padding:4px 16px 12px;gap:0;overflow:hidden}
+.top,.bot{display:flex;gap:10px;align-items:center;flex:none}.top{justify-content:space-between;padding-left:50px;margin-bottom:18px}
+#dev,.seg,#new,#find,#menu{background:var(--c3);border:1px solid #29292d}#dev{border-radius:99px}.seg{display:flex;border-radius:99px;overflow:hidden}.seg button{width:48px;justify-content:center;border-radius:0;padding:0}.seg button+button{border-left:1px solid #2c2c30}
+#list{flex:1;overflow:auto}summary{display:flex;gap:10px;align-items:center;color:var(--mut);font-weight:600;font-size:15px;padding:10px 0;list-style:none}summary svg:last-child{margin-left:auto}
+#list a{display:flex;gap:8px;padding:11px 12px 11px 24px;border-radius:99px}#list a span{flex:1;overflow:hidden;text-overflow:ellipsis}#list a.on{background:var(--sec)}
+#new{flex:1;justify-content:flex-start;min-height:52px;border-radius:99px;margin:0;padding:0 24px;color:var(--ink)}#find{width:52px;height:52px;border-radius:50%;justify-content:center;padding:0}
+main{padding:4px 16px 14px;background:radial-gradient(70% 55% at 50% 100%,#101b30 0,transparent 100%)}
+#menu{display:inline-flex;width:40px;height:40px;padding:0;justify-content:center;border-radius:50%;margin-left:12px}
+#log{max-width:820px}.empty{gap:8px}.empty h1{font-size:31px;font-weight:500}.empty p{font-size:17px}
+.repo{display:flex;align-self:flex-start;max-width:100%;border:1px solid var(--line);border-radius:99px;background:#121318;margin-bottom:2px}.repo button{min-height:34px;padding:4px 12px;gap:6px;border-radius:99px;white-space:nowrap}#br{color:var(--mut);padding-left:0}
+.composer{max-width:none;border-radius:24px;border-color:var(--line)!important;background:#14151b;padding:10px 14px 8px}textarea{padding:4px 2px 12px;font-size:17px}
+.composer .row{flex-wrap:nowrap}#model{border:0;background:var(--c3);border-radius:99px;min-height:34px;padding:4px 16px;min-width:0;white-space:nowrap}#model small{text-transform:capitalize;font-size:15px}
+#plus,#mode,#mic{border:0;width:34px;min-height:34px;padding:0;justify-content:center;border-radius:50%}
+#mic{margin-left:auto}#send{margin:0 0 0 6px;width:34px;height:34px;min-height:34px;background:var(--c3);color:var(--ink)}
+#split{width:1px;background:#111;z-index:1}#split::before{display:none}#split::after{position:absolute;height:48px;width:4px;left:-12px;background:#5b5c66}#split:before{display:block;content:"";position:absolute;inset:0 -12px;width:auto;background:none}
+@media(max-width:700px){aside{width:min(360px,88%)}#menu{margin:0}}
+.empty p{font-size:18px}#list a,#proj,#br{font-size:17px;font-weight:500}#dev,#model b{font-weight:600}summary{font-size:16px}
+dialog select{width:100%;padding:16px;border-radius:12px;background:var(--c3);color:var(--ink);border:1px solid var(--line);font:inherit}
+.act{width:100%;justify-content:flex-start;padding:4px 2px;min-height:36px;color:var(--mut);white-space:nowrap}.act span{overflow:hidden;text-overflow:ellipsis}.act.live span{animation:pulse 1.4s ease-in-out infinite}@keyframes pulse{50%{opacity:.45}}
+#tasks{flex:none;border:1px solid var(--line);border-radius:20px;background:#14151b;padding:0 16px}#tasks summary,.tl summary{color:var(--ink);font-weight:500}#tasks summary span,.tl summary span,.tl small{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#tasks ul{list-style:none;margin:0;padding:0 0 12px;max-height:30vh;overflow:auto;color:var(--mut)}#tasks li{padding:4px 0}
+.tl details{border-bottom:1px solid var(--line)}.tl small{font:12px monospace;color:var(--mut)}.tl pre{margin:0 0 12px 30px;font-size:12px;color:var(--mut);white-space:pre-wrap;overflow-wrap:anywhere}.tl .bad{color:var(--err)}
+.steps p{margin:16px 0 6px;font-weight:500}.steps pre{margin:6px 0;padding:12px;border-radius:12px;background:var(--c3);font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+dialog .tabs button{flex:1;width:auto;min-height:40px;padding:8px;text-align:center;border:1px solid var(--line)}dialog .copy{width:auto;min-height:34px;padding:4px 16px;border:1px solid var(--line)}dialog .alt{text-align:center;padding:8px;color:var(--pri)}
+</style>
+<aside><div class="top"><button id="dev"><svg viewBox="0 0 24 24"><path d="M7 18a4 4 0 0 1-.5-8 6 6 0 0 1 11.5 1.5 3.3 3.3 0 0 1-.5 6.500z"/></svg><b></b><svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg></button><div class="seg"><button id="filter" aria-label="Filter"><svg viewBox="0 0 24 24"><path d="M4 7h16M7 12h10M10 17h4"/></svg></button><button id="who" aria-label="Account"><svg viewBox="0 0 24 24"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM5 20v-1c0-3 3-4 7-4s7 1 7 4v1z"/></svg></button></div></div><div id="list"></div><div class="bot"><button id="new"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span></span></button><button id="find" aria-label="Search"><svg viewBox="0 0 24 24"><path d="M17 11a6 6 0 1 1-12 0 6 6 0 0 1 12 0zM16 16l4 4"/></svg></button></div></aside><div id="split"></div>
+<main><header><button id="menu" aria-label="Sidebar"><svg viewBox="0 0 24 24"><path d="M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM9 4v16M16 9l-3 3 3 3"/></svg></button></header>
+<div id="log"></div><div class="repo"><button id="proj"><svg viewBox="0 0 24 24"><path d="M9 20c-4 1-4-2-6-2m12 4v-4c0-1 0-1.500-.5-2 3-.3 6-1.500 6-6a5 5 0 0 0-1.300-3.500 4 4 0 0 0-.1-3.500s-1.100-.3-3.600 1.300a12 12 0 0 0-7 0C6 2.700 5 3 5 3a4 4 0 0 0 0 3.500A5 5 0 0 0 3.500 10c0 4.500 3 5.700 6 6-.5.5-.5 1-.5 2v4"/></svg><span></span></button><button id="br">· <span></span><svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg></button></div>
+<details id="tasks" hidden><summary><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg><span></span><small></small><svg viewBox="0 0 24 24"><path d="M7 14l5-5 5 5"/></svg></summary><ul></ul></details>
+<div class="composer"><div class="row" id="att"></div><textarea id="text" rows="1" placeholder="Describe a task or ask a question"></textarea>
+<div class="row"><button id="plus" aria-label="Add"><svg class="" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button><button id="model"><b></b><small></small></button><button id="mode" aria-label="Permissions"><svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V6zM12 8v5M12 16v.1"/></svg></button><button id="mic" aria-label="Voice"><svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button><button id="send" aria-label="Send"><svg class="a" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg><svg class="b" viewBox="0 0 24 24"><path d="M7 7h10v10H7z"/></svg></button></div></div></main>
+<dialog id="d"></dialog><input type="file" id="file" multiple hidden>
+<script src="cloud.js"></script>
+<script>
+const $=s=>document.querySelector(s),el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+const get=(k,d)=>JSON.parse(localStorage.getItem(k))??d,set=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
+let devs=get('devs',[]),cur=get('cur',0),o=get('opts',{mode:'ask',effort:'low'}),info=null,repo=null,chat=null,seen=0,busy=false,files=[],gen=0,last=null,act=null;
+const svg=d=>'<svg viewBox="0 0 24 24"><path d="'+d+'"/></svg>',CHEV=svg('M9 6l6 6-6 6'),TERM='M3 5h18v14H3zM7 9l3 3-3 3M13 15h4',CODE='M8 8l-4 4 4 4M16 8l4 4-4 4';
+const kind=t=>/^(\$|run_command)/.test(t)?'Run command':/^read/.test(t)?'Read file':/^(edit|write)/.test(t)?'Edit file':/^(grep|search)/.test(t)?'Search':/^list/.test(t)?'List files':t.split(' ')[0];
+function activity(){if(!act){const a=act=el('button','act');a.items=[];a.innerHTML=svg(CODE)+'<span></span>'+CHEV;a.onclick=()=>turn(a);$('#log').append(a)}return act}
+function label(){if(!act)return;const t=act.items.filter(i=>i.k==='tool'),n=[...new Set(t.map(i=>kind(i.text)))].slice(0,2),p=act.items.at(-1),more=t.length-n.length;
+ act.hidden=!busy&&!p;act.classList.toggle('live',busy);
+ act.querySelector('span').textContent=busy?(p?.k==='tool'&&p.out==null?kind(p.text)+': '+p.text:'Thinking…'):n.length?'Used '+n.join(', ')+(more?', and '+more+' more':''):'Thought process'}
+function turn(a){if(!D.open||D.tl!==a){sheet('Turn activity',[]);D.tl=a}
+ const x=el('button','x'),L=el('div','tl');x.innerHTML=svg('M6 6l12 12M18 6L6 18');x.ariaLabel='Close';x.onclick=shut;
+ for(const i of a.items){const think=i.k==='think',d=el('details'),h=el('summary'),m=el('span');h.innerHTML=svg(think?'M12 9v6M9 12h6':i.text[0]==='$'?TERM:CODE);m.append(think?'Thought':kind(i.text),el('small','',i.text));h.append(m);h.insertAdjacentHTML('beforeend',CHEV);
+  d.append(h,el('pre',i.bad?'bad':'',think?i.text:i.text+(i.out?'\n'+i.out:'')));d.open=!!i.open;d.ontoggle=()=>i.open=d.open;L.append(d)}
+ D.replaceChildren(D.firstChild,x,L)}
+function tasks(t=[]){const T=$('#tasks');T.hidden=!t.length;if(!t.length)return;const c=t.find(x=>x.status==='in_progress')||t.find(x=>x.status!=='done')||t.at(-1);
+ T.querySelector('span').textContent=c.text;T.querySelector('small').textContent=t.filter(x=>x.status==='done').length+'/'+t.length;
+ T.querySelector('ul').replaceChildren(...t.map(x=>el('li','',({done:'✓ ',in_progress:'◐ '}[x.status]||'○ ')+x.text)))}
+const MODES={ask:['Ask first','Reads run freely. Edits and commands wait for you.'],auto:['Edit freely','File edits run. Commands still wait.'],yolo:['Run everything','No prompts. The agent can run any command on that computer.'],plan:['Plan only','Read-only.']};
+async function api(path,body){const d=devs[cur];if(!d)return local(path,body);
+ const r=await fetch(d.url+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+d.code,...body&&{'Content-Type':'application/json'}},body:body&&JSON.stringify(body)});
+ const j=await r.json();if(!r.ok)throw Error(j.error);return j}
+let err='';const fail=e=>{const x=el('div','error',e.message);$('#log').append(x);x.scrollIntoView()};
+const D=$('#d');let T,y0=null;
+function shut(){if(!D.open||D.classList.contains('out'))return;D.classList.add('out');T=setTimeout(()=>{D.close();D.classList.remove('out')},180)}
+function sheet(title,items,from){clearTimeout(T);D.close();D.tl=null;D.className=from?'menu':'';D.style.transform='';D.replaceChildren(...from?[]:[el('b','',title)]);$('aside').classList.remove('open');
+ if(from){const r=from.getBoundingClientRect();D.style.setProperty('--x',r.left+'px');D.style.setProperty('--y',innerHeight-r.top+6+'px')}
+ for(const [label,sub,fn,keep,sel,icon] of items){const b=el('button',sel?'sel':'');if(icon)b.innerHTML='<svg viewBox="0 0 24 24"><path d="'+icon+'"/></svg>';b.append(el('span','',label));if(sub)b.append(el('small','',sub));b.onclick=()=>{if(!keep)shut();fn()};D.append(b)}
+ D.showModal()}
+function form(title,fields,done){sheet(title,[]);const ins=fields.map(f=>{const i=el('input');i.placeholder=f;D.append(i);return i});
+ const b=el('button','go','Save');b.onclick=()=>{shut();done(ins.map(i=>i.value.trim()))};D.append(b)}
+function back(){if(D.open){shut();return true}const a=$('aside'),was=a.classList.contains('open');a.classList.remove('open');return was}
+D.onclick=e=>{const r=D.getBoundingClientRect();if(e.target===D&&(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom))shut()};
+D.oncancel=e=>{e.preventDefault();shut()};
+D.ontouchstart=e=>{y0=!D.className&&D.scrollTop<=0&&!e.target.closest('.scroll')?e.touches[0].clientY:null};
+D.ontouchmove=e=>{if(y0!=null)D.style.transform='translateY('+Math.max(0,e.touches[0].clientY-y0)+'px)'};
+D.ontouchend=e=>{if(y0!=null){if(e.changedTouches[0].clientY-y0>90)shut();else D.style.transform=''}y0=null};
+addEventListener('click',e=>{const a=$('aside');if(a.classList.contains('open')&&!e.target.closest('aside,dialog')){a.classList.remove('open');e.stopPropagation()}},true);
+addEventListener('pointerdown',e=>{const t=e.target.closest('button,aside a');if(!t)return;const r=t.getBoundingClientRect(),i=el('i','rip');i.style.left=e.clientX-r.left+'px';i.style.top=e.clientY-r.top+'px';t.append(i);setTimeout(()=>i.remove(),500)});
+function labels(){const t=(q,v)=>$(q).textContent=v;const R=devs[cur];t('#dev b',R?'Remote':'Phone');t('#new span','New in '+(R?'Remote':'Phone'));$('.repo').style.display=R?'':'none';
+ t('#proj span',o.project||'No project');t('#br span',repo?.current&&(o.branch||repo.current)||'Default');
+ t('#model b',o.model||'Model');t('#model small',o.effort);$('#send').classList.toggle('stop',busy);set('opts',o)}
+async function refresh(){try{info=await api('/info');if(devs[cur]?.url.startsWith('https:'))for(const p of info.providers)if(keys[p.id])p.ready=true;
+ if(o.project&&!info.projects.includes(o.project))o.project=null;
+ const p=info.providers.find(p=>p.id===o.provider)||info.providers.find(p=>p.id===info.provider);o.provider=p.id;if(!p.models.includes(o.model))o.model=p.models[0];
+ repo=o.project?await api('/repo?project='+encodeURIComponent(o.project)):null;
+ list();
+err=''}catch(e){info=null;err=e.message;fail(e)}labels()}
+let only=null,q='';
+const age=t=>{const m=(Date.now()/1000-t)/60;return !t?'':m<60?Math.max(1,m|0)+'m':m<1440?(m/60|0)+'h':(m/1440|0)+'d'};
+function list(){const L=$('#list');L.replaceChildren();if(!info)return;
+ for(const n of ['',...info.projects]){const cs=info.chats.filter(c=>c.project===n&&c.title.toLowerCase().includes(q));if(!cs.length||only!==null&&only!==n)continue;
+  const d=el('details'),h=el('summary');d.open=true;h.innerHTML='<svg viewBox="0 0 24 24"><path d="M7 18a4 4 0 0 1-.5-8 6 6 0 0 1 11.5 1.5 3.3 3.3 0 0 1-.5 6.500z"/></svg><span></span><svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>';h.querySelector('span').textContent=n||'Chats';d.append(h);
+  for(const c of cs){const a=el('a',c.id===chat?'on':'');a.append(el('span','',c.title),el('small','',age(c.time)));a.onclick=()=>open_(c.id,c.project);d.append(a)}L.append(d)}}
+function home(){chat=null;gen++;busy=false;seen=0;last=null;act=null;tasks();
+ const box=el('div','empty'),h=new Date().getHours();
+ box.append(el('h1','',(h<12?'Morning':h<18?'Afternoon':'Evening')+(o.name?', '+o.name:'')),el('p','',info?'What should we work on?':cloud()?'The cloud environment is asleep':'Connect a computer to start'));
+ if(!info&&cloud()){const b=el('button','go','Wake cloud');b.onclick=wake;box.append(b)}else if(!info){const b=el('button','go','Connect a computer');b.onclick=()=>connect();const g=el('button','tonal','Setup guide');g.onclick=()=>guide();box.append(b,g)}
+ if(err&&!cloud())box.append(el('p','error','Could not connect: '+err));
+ if(info&&!devs[cur]&&!Object.keys(keys).length){const b=el('button','go','Add API key');b.onclick=()=>setup();const g=el('button','tonal','Set up a computer');g.onclick=()=>guide();box.append(b,g)}
+ $('#log').replaceChildren(box);list();labels()}
+function open_(id,project){o.project=project;o.branch=null;$('aside').classList.remove('open');home();chat=id;$('#log').replaceChildren();refresh();poll(gen)}
+function show(e){const L=$('#log');
+ if(e.t==='text'){if(!last){last=el('div');L.append(last)}last.textContent+=e.text;return}last=null;
+ if(e.t==='todos')return tasks(e.items);
+ if(e.t==='user'){act=null;tasks()}
+ if(e.t==='tool'){activity().items.push({k:'tool',text:e.text});return label()}
+ if(e.t==='done'){const i=act?.items.find(i=>i.k==='tool'&&i.out==null);if(i){i.out=e.text;i.bad=e.bad}return label()}
+ if(e.t==='think'){const a=activity(),p=a.items.at(-1);if(p?.k==='think')p.text+=e.text;else a.items.push({k:'think',text:e.text});return label()}
+ if(e.t==='note'&&e.text==='thinking...'){activity();return label()}
+ if(e.t==='ask'){const b=el('div','ask',e.text);b.append(el('pre','',e.preview));const r=el('div','row');
+  for(const [n,a] of [['Allow','yes'],['Always allow','always'],['Deny','no']]){const x=el('button',{yes:'go',always:'tonal'}[a],n);x.onclick=()=>api('/approve',{id:chat,answer:a}).catch(fail);r.append(x)}b.append(r);L.append(b)}
+ else if(e.t==='answered')L.querySelectorAll('.ask .row').forEach(r=>r.remove());
+ else L.append(el('div',(e.t==='user'?'u':e.t)+(e.bad?' bad':''),e.text))}
+async function poll(g){if(g!==gen)return;try{const r=await api('/events?id='+chat+'&after='+seen);if(g!==gen)return;
+ const L=$('#log'),end=L.scrollHeight-L.scrollTop-L.clientHeight<80;r.events.forEach(show);seen+=r.events.length;if(end)L.scrollTop=L.scrollHeight;
+ const was=busy;busy=r.busy;labels();label();if(D.open&&D.tl&&(r.events.length||was!==busy))turn(D.tl);if(!busy){if(was){refresh();if(cloud()&&o.autostop!==false)stopCloud(g)}return}}catch(e){if(cloud()&&e.name!=='Error')return asleep();fail(e)}setTimeout(()=>poll(g),devs[cur]?900:150)}
+$('#send').onclick=async()=>{if(busy)return api('/stop',{id:chat}).catch(fail);const text=$('#text').value.trim();if(!text)return;
+ busy=true;labels();
+ try{if(cloud())await api('/info').catch(()=>{note('Starting your cloud environment…');return wakeCloud(cloud())});const r=await api('/run',{...o,id:chat,text,files,key:devs[cur]?.url.startsWith('https:')?keys[o.provider]:void 0,autostop:o.autostop!==false});if(!chat){chat=r.id;$('#log').replaceChildren()}$('#text').value='';files=[];$('#att').replaceChildren();poll(++gen)}catch(e){busy=false;labels();cloud()&&!(e.message&&e.name==='Error')?asleep():fail(e)}};
+function connect(pre=''){form('Connect a computer',['Address, e.g. http://192.168.1.20:8765','Pairing code'],([url,code])=>{if(!/^https?:\/\//.test(url))url='http://'+url;devs.push({url:url.replace(/\/+$/,''),code});cur=devs.length-1;set('devs',devs);set('cur',cur);o.project=o.branch=null;refresh().then(home)})
+ D.querySelector('input').value=pre;const h=el('button','alt','Setup guide');h.onclick=()=>guide(pre?'termux':'pc');D.append(h)}
+$('#who').onclick=$('#dev').onclick=()=>sheet('Settings',[['API key','',()=>setup(),true],['Auto-stop cloud after each task',o.autostop===false?'Off':'On',()=>{o.autostop=o.autostop===false;set('opts',o)}],['Free cloud environment','GitHub Codespaces',()=>cloudSheet(),true],['Use this phone','No computer needed',()=>{cur=-1;set('cur',cur);o.project=o.branch=null;refresh().then(home)},0,!devs[cur]],['Your name',o.name||'',()=>form('Your name',['Name'],([n])=>{o.name=n;set('opts',o);if(!chat)home()}),true],...devs.map((d,i)=>[d.url,'',()=>{cur=i;set('cur',i);o.project=o.branch=null;info=null;refresh().then(home)},0,i===cur]),['Setup guide','Computer or Termux',()=>guide(),true],['Connect a computer','',connect,true],
+ ...devs[cur]?[['Forget selected computer','',()=>{devs.splice(cur,1);cur=0;set('devs',devs);set('cur',0);repo=null;o.project=null;refresh().then(home)}]]:[]]);
+$('#proj').onclick=()=>sheet('Project',[...(info?.projects||[]).map(p=>[p,'',()=>{o.project=p;o.branch=null;refresh().then(home)},0,p===o.project]),
+ ['No project','Just chat',()=>{o.project=o.branch=null;refresh().then(home)},0,!o.project],
+ ['Clone a repository','',()=>form('Clone',['https://github.com/you/repo'],async([url])=>{try{o.project=(await api('/clone',{url})).name;await refresh();home()}catch(e){fail(e)}}),true]]);
+$('#br').onclick=()=>sheet('Branch',(repo?.branches||[]).map(b=>[b,'',()=>{o.branch=b;repo.current=b;labels()},0,b===repo.current]));
+$('#mode').onclick=()=>!devs[cur]?sheet('Permissions apply only with a computer',[]):sheet('Permissions',Object.entries(MODES).map(([k,[n,s]])=>[n,s,()=>{o.mode=k;labels()},0,k===o.mode]));
+const cap=v=>v[0].toUpperCase()+v.slice(1);
+function models(){sheet('Select model',[]);
+ const x=el('button','x'),g=el('div','group scroll'),g2=el('div','group');x.innerHTML='<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';x.ariaLabel='Close';x.onclick=shut;
+ for(const p of (info?.providers||[]).filter(p=>p.ready&&p.id!=='custom'&&p.id!=='ollama'||p.id===o.provider||p.id===info.provider))for(const m of p.models){
+  const b=el('button'),on=p.id===o.provider&&m===o.model;b.append(el('span','',m),el('small','',p.label+(p.ready?'':', no API key')),el('em','on',on?'✓':''));b.onclick=()=>{o.provider=p.id;o.model=m;labels();shut()};g.append(b)}
+ const e=el('button');e.append(el('span','','Effort'),el('em','',cap(o.effort)+' ›'));e.onclick=effort;g2.append(e);
+ D.append(x,...g.children.length?[g]:[],g2,el('small','hint','Higher effort thinks longer before answering.'))}
+function effort(){sheet('Effort',['none','low','medium','high'].map(v=>[cap(v),'',()=>{o.effort=v;labels();models()},1,v===o.effort]))}
+$('#model').onclick=models;
+const type=s=>{$('#text').value+=s;setTimeout(()=>$('#text').focus(),200)};
+$('#plus').onclick=()=>sheet('',[['Files','',()=>{D.close();$('#file').click()},1,0,'M8 12l6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l8-8'],
+ ['Mention a file','',()=>sheet('Mention a file',(repo?.files||[]).map(f=>[f,'',()=>type(' @'+f+' ')])),1,0,'M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-4 7.5'],
+ ['Actions','',()=>sheet('Actions',['Review the uncommitted changes','Run the tests and fix failures','Explain this codebase'].map(a=>[a,'',()=>type(a)])),1,0,'M3 5h18v14H3zM7 9l3 3-3 3M13 15h4']],$('#plus'));
+$('#file').onchange=async e=>{for(const f of [...e.target.files].slice(0,5)){if(f.size>60000){fail(Error(f.name+' is over 60 KB.'));continue}
+ const data=await new Promise(r=>{const x=new FileReader();x.onload=()=>r(x.result.split(',')[1]||'');x.readAsDataURL(f)});files.push({name:f.name,data});$('#att').append(el('span','note',f.name))}e.target.value=''};
+$('#menu').onclick=()=>innerWidth>700?size($('aside').classList.contains('shut')?430:0):$('aside').classList.toggle('open');
+$('#filter').onclick=()=>sheet('Show',[['All',null],['Chats',''],...(info?.projects||[]).map(p=>[p,p])].map(([n,v])=>[n,'',()=>{only=v;list()},0,only===v]));
+$('#find').onclick=()=>form('Search tasks',['Title contains'],([v])=>{q=v.toLowerCase();list()});
+$('#mic').onclick=()=>location.href='app:mic';
+$('#new').onclick=()=>{$('aside').classList.remove('open');home()};
+const S=$('#split'),A=$('aside'),size=w=>{w==null?A.style.removeProperty('--w'):A.style.setProperty('--w',w+'px');A.classList.toggle('shut',w===0);set('w',w)};let x0,moved;size(get('w',null));
+S.onpointerdown=e=>{x0=e.clientX;moved=false;S.setPointerCapture(e.pointerId);S.classList.add('drag')};
+S.onpointermove=e=>{if(!S.classList.contains('drag')||!moved&&Math.abs(e.clientX-x0)<6)return;moved=true;size(e.clientX<160?0:Math.round(Math.min(e.clientX,innerWidth*.6)))};
+S.onpointerup=S.onpointercancel=()=>{S.classList.remove('drag');if(!moved&&A.classList.contains('shut'))size(430)};
+const P={anthropic:['Anthropic (Claude)','https://api.anthropic.com/v1/messages',['claude-sonnet-5-6','claude-opus-5-6','claude-haiku-5-5']],
+openrouter:['OpenRouter','https://openrouter.ai/api/v1',['z-ai/glm-5.3:free','recursive/flint-v1.1:free','nvidia/nemotron-3-ultra-550b-a55b:free','google/gemma-4-26b-a4b-it:free','openrouter/free']],
+openai:['OpenAI','https://api.openai.com/v1',['gpt-6.2-sol','gpt-6-luna','gpt-6.3-astra']],
+gemini:['Google Gemini','https://generativelanguage.googleapis.com/v1beta/openai',['gemini-4-hydrogen','gemini-helium','gemini-3.5-flash-lite']],
+deepseek:['DeepSeek','https://api.deepseek.com/v1',['deepseek-flash','deepseek-v4-pro']],
+groq:['Groq','https://api.groq.com/openai/v1',['openai/gpt-oss-120b','qwen/qwen3.8-27b','openai/gpt-oss-20b']]};
+const keys=get('keys',{}),chats=get('chats',[]),runs={};
+const past=c=>(c?.m||[]).map(x=>x.role==='user'?{t:'user',text:x.show}:{t:'text',text:x.content});
+async function local(path,b){const [p,query]=path.split('?'),Q=new URLSearchParams(query);
+ if(p==='/info')return{device:'This phone',projects:[],provider:Object.keys(keys)[0]||'anthropic',chats:chats.map(c=>({id:c.id,title:c.title,time:c.time,project:''})),providers:Object.entries(P).map(([id,[label,,models]])=>({id,label,models,ready:!!keys[id]}))};
+ if(p==='/events'){const id=Q.get('id'),r=runs[id];return{events:(r?r.ev:past(chats.find(c=>c.id===id))).slice(+Q.get('after')),busy:!!r?.busy}}
+ if(p==='/stop'){runs[b.id]?.ctl.abort();return{}}
+ if(p!=='/run')throw Error('This needs a connected computer.');
+ const key=keys[b.provider];if(!key){setup(b.provider);throw Error('Add your API key first.')}
+ let c=chats.find(c=>c.id===b.id);if(!c){c={id:'L'+Date.now(),title:b.text.slice(0,70),m:[]};chats.unshift(c)}
+ let full=b.text;for(const f of b.files||[])full+='\n\n<file name="'+f.name+'">\n'+new TextDecoder().decode(Uint8Array.from(atob(f.data),x=>x.charCodeAt(0)))+'\n</file>';
+ const r=runs[c.id]={ev:[...(runs[c.id]?.ev||past(c)),{t:'user',text:b.text}],busy:true,ctl:new AbortController()};
+ c.m.push({role:'user',content:full,show:b.text});c.time=Date.now()/1000;set('chats',chats);
+ let out='';const msgs=c.m.map(({role,content})=>({role,content}));
+ stream(b,key,msgs,r.ctl.signal,(x,th)=>{if(th)return r.ev.push({t:'think',text:x});out+=x;r.ev.push({t:'text',text:x})})
+ .catch(e=>r.ev.push(e.name==='AbortError'?{t:'note',text:'Stopped.'}:{t:'error',text:e.message}))
+ .finally(()=>{if(out){c.m.push({role:'assistant',content:out});set('chats',chats)}r.busy=false});
+ return{id:c.id}}
+async function stream(b,key,messages,signal,emit){const ant=b.provider==='anthropic',url=P[b.provider][1]+(ant?'':'/chat/completions');
+ const body={model:b.model,messages,stream:true,...ant&&{max_tokens:8192}};if(!ant&&b.effort!=='none')body.reasoning_effort=b.effort;
+ const go=()=>fetch(url,{method:'POST',signal,headers:{'Content-Type':'application/json',...ant?{'x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'}:{Authorization:'Bearer '+key}},body:JSON.stringify(body)});
+ let res=await go();
+ if(!res.ok){let t=await res.text();if(body.reasoning_effort&&/reasoning/i.test(t)){delete body.reasoning_effort;res=await go();if(!res.ok)t=await res.text()}if(!res.ok)throw Error(res.status+': '+t.slice(0,300))}
+ const rd=res.body.getReader(),dec=new TextDecoder();let buf='';
+ for(;;){const {done,value}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});const lines=buf.split('\n');buf=lines.pop();
+  for(const l of lines){if(!l.startsWith('data:')||l.includes('[DONE]'))continue;const j=JSON.parse(l.slice(5));if(j.error)throw Error(j.error.message);const x=ant?j.delta?.text:j.choices?.[0]?.delta?.content;const d=j.choices?.[0]?.delta,th=ant?j.delta?.thinking:d?.reasoning||d?.reasoning_content;if(th)emit(th,1);if(x)emit(x)}}}
+function setup(id=o.provider in P?o.provider:'anthropic'){sheet('API key',[]);
+ const sel=el('select'),i=el('input'),save=el('button','go','Save'),del=el('button','','Remove this key');
+ for(const k in P)sel.append(new Option(P[k][0]+(keys[k]?' ✓':''),k));
+ sel.value=id;i.type='password';const hint=()=>i.placeholder=keys[sel.value]?'Saved. Paste to replace':'Paste your API key';sel.onchange=hint;hint();
+ const done=()=>{set('keys',keys);shut();refresh().then(()=>{if(!chat)home()})};
+ save.onclick=()=>{const v=i.value.trim();if(v)keys[sel.value]=v;if(!keys[sel.value])return i.focus();o.provider=sel.value;done()};
+ del.onclick=()=>{delete keys[sel.value];done()};
+ D.append(sel,i,save,del,el('small','hint','Stored only on this device.'))}
+const copy=t=>{const a=el('textarea');a.value=t;D.append(a);a.select();document.execCommand('copy');a.remove()};
+const CLONE='cd ~\ngit clone https://github.com/SyedRafidulcoder/pocketcode.git',KEY='cd ~/pocketcode\npython3 -m pocketcode setup',RUN='cd ~/pocketcode\npython3 -m pocketcode.remote --root ~/projects';
+const GUIDE={pc:{name:'Computer',url:'',help:'Next time, only step 4 is needed. Can’t connect? Keep the server running, use the same Wi-Fi and allow port 8765 through the firewall. The connection isn’t encrypted, so use a network you trust.',steps:[
+ ['Install Python 3.9 or newer and Git','On Windows, use PowerShell and type py instead of python3.'],
+ ['Download PocketCode','',CLONE],
+ ['Add your API key','Keys saved in this app aren’t sent to the computer.',KEY],
+ ['Start the server','Your projects go in the projects folder in your home folder.',RUN],
+ ['Connect','Tap Connect, then enter the address and pairing code the server shows.']]},
+termux:{name:'Termux',url:'http://127.0.0.1:8765',help:'Next time, only step 5 is needed. If Android keeps closing Termux, turn off battery optimization for it.',steps:[
+ ['Install Termux from F-Droid','The Play Store version is a separate, experimental build.'],
+ ['Install Python and Git','','pkg update && pkg install -y python git'],
+ ['Download PocketCode','',CLONE],
+ ['Add your API key','Keys saved in this app aren’t sent to Termux.',KEY],
+ ['Start the server','Leave Termux running.','termux-wake-lock\n'+RUN+' --host 127.0.0.1'],
+ ['Connect','Tap Connect and enter the pairing code. The address is filled in for you.']]}};
+function guide(k='pc'){sheet('Setup guide',[]);const tabs=el('div','row tabs'),body=el('div','steps');D.append(tabs,body);
+ const pick=k=>{const g=GUIDE[k];tabs.replaceChildren(...Object.keys(GUIDE).map(n=>{const b=el('button',n===k?'tonal':'',GUIDE[n].name);b.onclick=()=>pick(n);return b}));
+  body.replaceChildren();g.steps.forEach(([t,note,cmd],i)=>{body.append(el('p','',i+1+'. '+t));if(note)body.append(el('small','',note));if(cmd){const c=el('button','copy','Copy');c.onclick=()=>{copy(cmd);c.textContent='Copied'};body.append(el('pre','',cmd),c)}});
+  const go=el('button','go','Connect');go.onclick=()=>connect(g.url);body.append(go,el('small','hint',g.help))};pick(k)}
+function cloud(){return devs[cur]?.url.match(/^https:\/\/(.+)-8765\./)?.[1]}
+function wake(){note('Starting your cloud environment…');wakeCloud(cloud()).then(refresh).then(home).catch(fail)}
+function note(text){const x=el('div','note',text);$('#log').append(x);x.scrollIntoView()}
+function asleep(){const x=el('button','go','Wake cloud');x.onclick=wake;note('The cloud environment is asleep. Tap Wake cloud, then send again.');$('#log').append(x);x.scrollIntoView()}
+function nap(ms){return new Promise(r=>setTimeout(r,ms))}
+async function gh(path,method='GET',body){const r=await fetch('https://api.github.com'+path,{method,cache:'no-store',headers:{Authorization:'Bearer '+get('ght',''),Accept:'application/vnd.github+json'},body:body&&JSON.stringify(body)});
+ const j=await r.json().catch(()=>({}));if(!r.ok)throw Error('GitHub: '+(j.message||r.status));return j}
+async function wakeCloud(name){let c=await gh('/user/codespaces/'+name);
+ for(let i=0;c.state!=='Available';i++){if(i>100)throw Error('The codespace did not start.');if(c.state==='Shutdown')await gh('/user/codespaces/'+name+'/start','POST').catch(e=>{if(i>3)throw e});await nap(3000);c=await gh('/user/codespaces/'+name)}
+ for(let i=0;i<80;i++){try{await api('/info');return}catch(e){}if(i===20){note('Opening the codespace to start the server. Come back here once it loads.');location.href=c.web_url}await nap(3000)}
+ throw Error('The cloud server did not respond.')}
+async function setupCloud(){try{home();note('Setting up your cloud environment. The first start takes a few minutes.');
+ const me=(await gh('/user')).login,R='/repos/'+me+'/pocketcode-cloud';
+ const repo=await gh(R).catch(()=>gh('/user/repos','POST',{name:'pocketcode-cloud',private:true,auto_init:true}));
+ if(!repo.private)throw Error('Your pocketcode-cloud repository must be private.');
+ const code=get('ccode','')||Array.from(crypto.getRandomValues(new Uint8Array(24)),x=>x.toString(16).padStart(2,'0')).join('');set('ccode',code);
+ const br=repo.default_branch,head=(await gh(R+'/git/ref/heads/'+br)).object.sha,base=(await gh(R+'/git/commits/'+head)).tree.sha;
+ const tree=await gh(R+'/git/trees','POST',{base_tree:base,tree:Object.entries({...CLOUD_FILES,'.pocketcode_token':code}).map(([path,content])=>({path,content,mode:'100644',type:'blob'}))});
+ const commit=await gh(R+'/git/commits','POST',{message:'PocketCode server',tree:tree.sha,parents:[head]});
+ await gh(R+'/git/refs/heads/'+br,'PATCH',{sha:commit.sha});
+ const c=(await gh(R+'/codespaces')).codespaces[0]||await gh(R+'/codespaces','POST',{display_name:'PocketCode',idle_timeout_minutes:30});
+ const url='https://'+c.name+'-8765.app.github.dev';let i=devs.findIndex(d=>d.url===url);if(i<0)i=devs.push({url,code})-1;else devs[i].code=code;
+ cur=i;set('devs',devs);set('cur',cur);o.project=o.branch=null;
+ await wakeCloud(c.name);await refresh();home();note('Cloud environment ready.')}catch(e){fail(e)}}
+function cloudSheet(){sheet('Free cloud environment',[['1. Get a GitHub token','Keep repo and codespace ticked, then copy it',()=>location.href='https://github.com/settings/tokens/new?scopes=repo,codespace&description=PocketCode'],
+ ['2. Paste token and start','',()=>form('GitHub token',['Paste token (blank keeps the saved one)'],([t])=>{if(t)set('ght',t);setupCloud()}),true],
+ ...get('ght','')?[['Remove saved token','',()=>set('ght','')]]:[]])}
+function stopCloud(g){setTimeout(async()=>{if(g!==gen||busy||!cloud())return;try{await gh('/user/codespaces/'+cloud()+'/stop','POST');note('Cloud environment stopped to save your hours.')}catch(e){note('Could not stop the cloud environment. '+e.message)}},8000)}
+home();refresh().then(()=>{home();if(!devs.length&&!Object.keys(keys).length)setup()});
+</script>

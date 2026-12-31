@@ -69,6 +69,7 @@ class ModelResponse:
     tool_calls: List[ToolCall] = field(default_factory=list)
     stop_reason: str = ""
     usage: Usage = field(default_factory=Usage)
+    reasoning: str = ""
 
 
 def _extract_error_message(body: str, status: int) -> str:
@@ -556,6 +557,7 @@ def _parse_openai_stream(
     stop_reason = ""
     usage = Usage()
     announced_thinking = False
+    think_parts = []
 
     for _event_name, data_str in _iter_sse_events(resp):
         if data_str == "[DONE]":
@@ -593,6 +595,10 @@ def _parse_openai_stream(
             if on_status:
                 on_status("thinking...")
 
+        thought = delta.get("reasoning") or delta.get("reasoning_content")
+        if isinstance(thought, str):
+            think_parts.append(thought)
+
         content = delta.get("content")
         if content:
             s = str(content)
@@ -623,6 +629,7 @@ def _parse_openai_stream(
         )
 
     return ModelResponse(
+        reasoning="".join(think_parts),
         text="".join(text_parts),
         tool_calls=tool_calls,
         stop_reason=stop_reason,

@@ -259,6 +259,9 @@ class Agent:
                 response.usage.output_tokens,
             )
 
+            if response.reasoning and hasattr(self.ui, "thought"):
+                self.ui.thought(response.reasoning)
+
             assistant_msg: Dict = {"role": "assistant", "content": response.text}
             if response.tool_calls:
                 assistant_msg["tool_calls"] = [
